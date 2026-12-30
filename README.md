@@ -1,8 +1,12 @@
 # ai-gag
 
+<img src="docs/icon.png" alt="ai-gag app icon — amber speech bubble with a black redaction bar and shield check" width="112" height="112" align="right" />
+
 **A gag order for your prompts.**
 
 A local-first redaction gate that finds secrets in logs and HAR files, lets you review and redact them, and only then allows the sanitized evidence to reach an AI model through your **OpenCode Go** subscription.
+
+![ai-gag social preview — local-first egress gate, HAR + logs, deterministic redaction, OpenCode Go gateway](docs/social-preview.png)
 
 [![CI](https://github.com/RogerBergling/ai-gag/actions/workflows/ci.yml/badge.svg)](https://github.com/RogerBergling/ai-gag/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/RogerBergling/ai-gag/actions/workflows/codeql.yml/badge.svg)](https://github.com/RogerBergling/ai-gag/actions/workflows/codeql.yml)
@@ -23,6 +27,35 @@ Synthetic demo data only. The screenshots use `DEMO_MODE=true`: fictional model 
 | Approved sanitized answer with history | |
 | --- | --- |
 | ![Approved demo answer after redaction with history sidebar](docs/screenshots/approved-answer.png) | |
+
+Regenerate the UI screenshots against demo mode with `node scripts/capture-screenshots.mjs` after building.
+
+## App icon and publishing assets
+
+The master mark is an amber prompt speech bubble crossed by a black redaction bar, with a small shield-check for the egress gate. It is used in the app header, browser favicon, PWA manifest, README and publishing assets.
+
+| Asset | Use |
+| --- | --- |
+| `public/icon.svg` / `public/favicon.svg` | Vector master mark and favicon |
+| `public/icons/icon-1024.png` | High-resolution app icon |
+| `public/icons/icon-512.png`, `icon-192.png` | PWA / app icons |
+| `public/icons/icon-maskable-512.png` | Full-bleed maskable PWA icon with content in the safe zone |
+| `public/icons/apple-touch-icon.png` | 180×180 Apple touch icon |
+| `public/icons/favicon-32.png`, `favicon-48.png` | PNG favicon fallbacks |
+| `docs/icon.png` | 1024×1024 icon for GitHub repository/package avatar and docs |
+| `docs/social-preview.png` / `public/social-preview.png` | 1280×640 GitHub repository social preview / Open Graph image |
+
+Regenerate all icon sizes and the social preview from the master SVG with:
+
+```bash
+node scripts/generate-icons.mjs
+```
+
+When publishing:
+- **GitHub repository / GHCR package avatar:** upload `docs/icon.png`.
+- **GitHub repository Social preview:** upload `docs/social-preview.png` (Settings → General → Social preview).
+- **PWA / browser:** served automatically from `public/icons/` and `public/favicon.svg` with the manifest in `public/manifest.webmanifest`.
+- **Docker image/package listing:** use `docs/icon.png` as the package logo; image labels include title, description, source, version and license.
 
 ## What it does
 
@@ -121,6 +154,7 @@ npm run build
 npm run check          # typecheck + lint + tests + build
 npx playwright install chromium   # once, for browser tests
 npm run test:e2e
+node scripts/generate-icons.mjs        # refresh icon set + social preview
 node scripts/capture-screenshots.mjs   # refresh README screenshots from demo mode
 ```
 
@@ -257,6 +291,11 @@ src/
     ai/client.ts             same-origin API + SSE client
     demo/demoData.ts         synthetic HAR/log/models/usage/history for demo + tests
     projectStore.ts          browser-local projects, custom rules and allowlist hashes
+public/
+  icon.svg / favicon.svg     vector app mark
+  icons/                     PNG app/PWA/favicon/apple-touch/maskable icon set
+  social-preview.png         1280x640 Open Graph image
+  manifest.webmanifest       PWA metadata with 192/512/maskable icons
 server/
   app.ts                     HTTP API, SSE streaming, static SPA, CSP/security headers
   gate.ts                    server-side approval/artifact re-scan gate
@@ -268,9 +307,10 @@ server/
   config.ts                  env-driven runtime config and validation
   main.ts                    production entrypoint
   opencode/                  OpenCode gateway Dockerfile + deny-all managed config
-docs/                        architecture, AI integration, deployment, screenshots
+docs/                        architecture, AI integration, deployment, icon.png,
+                             social-preview.png and screenshots/
 e2e/                         Playwright feature, download and gate tests
-scripts/                     server bundle, screenshot capture
+scripts/                     server bundle, icon generation, screenshot capture
 .github/workflows/           CI (tests, Gitleaks, Playwright, Trivy, container smoke),
                              CodeQL, GHCR publish (multi-arch, SBOM, cosign)
 Dockerfile / compose.yaml    hardened app + internal OpenCode gateway

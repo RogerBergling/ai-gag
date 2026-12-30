@@ -32,12 +32,7 @@ export function Header({
     <header className="topbar">
       <div className="brand">
         <div className="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 48 48" width="38" height="38" role="img">
-            <rect x="3" y="3" width="42" height="42" rx="11" fill="var(--accent)" />
-            <rect x="10" y="14" width="28" height="7" rx="2" fill="#10151c" />
-            <rect x="10" y="25" width="18" height="7" rx="2" fill="#10151c" />
-            <path d="M32 25h6v7h-6z" fill="#10151c" opacity=".45" />
-          </svg>
+          <img src="/icon.svg" alt="" width={42} height={42} />
         </div>
         <div>
           <div className="brand-line">

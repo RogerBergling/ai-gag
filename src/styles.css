@@ -180,7 +180,14 @@ code,
 .brand-mark {
   display: grid;
   place-items: center;
-  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.35));
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.25));
+}
+
+.brand-mark img {
+  display: block;
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
 }
 
 .brand-line {
