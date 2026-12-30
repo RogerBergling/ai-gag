@@ -1,0 +1,7 @@
+/* TEAM */
+  ai-gag — a local-first egress gate.
+  A gag order for your prompts.
+
+/* SITE */
+  Local-first. No analytics. No telemetry. No third-party scripts.
+  Sanitized artifacts only cross the model boundary after explicit approval.

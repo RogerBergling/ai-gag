@@ -1,0 +1,117 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please **do not open a public issue** for a security vulnerability.
+
+Use GitHub's private vulnerability reporting on this repository:
+<https://github.com/RogerBergling/ai-gag/security/advisories/new>.
+
+Include the affected version/commit, a minimal reproduction, impact and any suggested fix. Do not attach a real HAR/log file or real credentials. Use synthetic fixtures with fake secrets (`src/lib/demo/demoData.ts` is a good example). There is no bounty program.
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.x` / `latest` image | Yes |
+| `main` | Yes |
+
+## Security model
+
+`ai-gag` is an egress gate: the original evidence stays in the browser, and a deterministic scan → review → redact → preview → approve flow decides what may cross into the AI boundary.
+
+### Data path
+
+1. **Browser only until approval.** The selected file is read as text in the tab and sent to a module Web Worker. Parsing, detection, hashing, custom rules, redaction, diff preview and audit generation run in the Worker. The original file is never posted to the backend and never written to server disk.
+2. **Placeholder mapping stays local.** Raw matched values are kept only inside Worker memory. The main thread receives masked previews, metadata and salted value hashes (for allowlisting false positives). The mapping to typed placeholders such as `[REDACTED:API_KEY_1]` is never serialized, logged, stored in local storage, included in audit metadata or sent to the model.
+3. **Explicit approval.** The sanitized preview, download and send controls stay locked while any high-confidence finding is unreviewed. High-confidence findings cannot be kept raw; they must be redacted or explicitly marked false positive (which adds a salted SHA-256 value hash to the project allowlist, never the raw value). A manual edit to the sanitized output marks the preview stale and requires a Worker re-scan; invalid HAR/JSON is rejected.
+4. **Server-side gate.** `POST /api/ai/ask` and `/api/ai/stream` verify: explicit `approval.approved === true`; `unreviewedHighConfidence === 0`; valid `approvedAt`; question/model validation against the live Go catalog; sanitized artifact size within `MAX_UPLOAD_MB` and the 20 MiB OpenCode attachment limit; declared SHA-256 matches; HAR/JSON remains valid JSON; policy and custom regex rules are safe; then the server re-runs the same deterministic scanner on the submitted artifact. Any remaining high-confidence finding must match a salted hash in `allowlistHashes`; otherwise the request is rejected with type counts only (no values). The server writes the verified sanitized file to a scoped workspace and calls OpenCode.
+5. **Scoped OpenCode boundary.** The OpenCode container has no published port, runs read-only with all capabilities dropped, and sees only:
+   - `/workspace` — the shared sanitized-artifact volume (same path in app and OpenCode), containing only files written by the gate; and
+   - `/data` — its own SQLite/config/session state volume.
+
+   Original uploads are never mounted or copied into the OpenCode container. Managed `/etc/opencode/opencode.json` sets `permissions: [{"action":"*","resource":"*","effect":"deny"}]`, so OpenCode tools (read/edit/shell/webfetch/websearch/etc.) are denied. The model receives only the fixed preamble, the user question and the sanitized file attachment as untrusted evidence.
+6. **App metadata only.** SQLite stores session metadata (title derived from filename/model/date, project name, model, filename, artifact SHA-256, OpenCode session ID, timestamps) and audit JSON (counts by type/severity, policy/rules used, timestamps, hashes, server verification counts). Questions, answers, artifact content and raw secret values are not stored in the app database. Conversation history lives in OpenCode's `/data` volume.
+7. **No network calls on upload/scan.** With demo mode, no external requests happen at all. In live mode, the browser talks only to same-origin `/api/*` (CSP `connect-src 'self'`); only server-side code contacts OpenCode or the Go catalog/usage endpoints. No AI request is triggered on page load, upload, scan or preview.
+8. **Retention.** Originals are never stored server-side. Sanitized workspace files are deleted after `SANITIZED_RETENTION_MINUTES` (default 60; cleanup runs periodically and on AI requests). OpenCode session context remains in `opencode-data` until the user deletes the session from History or the volume is removed. Audit metadata remains in `ai-gag-data` until sessions are deleted or the volume is removed; document your own retention policy.
+
+### Why no login?
+
+The default deployment is internal-only and loopback-bound (`127.0.0.1:8080`). There is no user account or session cookie, so there is no password database, browser-held credential or CSRF token to steal. Browser POST/DELETE requests are checked for same-origin `Origin`/`Sec-Fetch-Site` and the API has no CORS allowance. If you expose the app to a wider network, terminate TLS and authenticate at a reverse proxy (SSO, VPN, mTLS, etc.) and set `APP_PUBLIC_ORIGIN` when the proxy rewrites `Host`.
+
+Demo mode is safe to show to anyone: it uses synthetic fixtures, a fictional model catalog, fake Go usage and simulated responses; the browser omits artifact content from demo requests and the server makes no OpenCode or external calls. Run a public demo as a separate instance with `AI_ENABLED=false` and no Go key.
+
+### Rendering untrusted content
+
+- All uploaded/derived strings are rendered as React text nodes or inside `<pre>`/table cells. The app does not use `dangerouslySetInnerHTML`, `innerHTML`, `eval` or `new Function`.
+- The sanitized preview stays locked until high-confidence findings are reviewed; the masked original replaces all detected values with `[MASKED:TYPE]` in the side-by-side view.
+- Error responses from the gate contain counts/types only, never matched values or excerpts.
+- Downloaded sanitized files use safe base names and are generated from the exact sanitized payload; object URLs are revoked after download.
+
+### Input and abuse limits
+
+| Limit | Default | Notes |
+| --- | --- | --- |
+| Upload size | 20 MiB (`MAX_UPLOAD_MB`, 1–200) | Enforced in the browser before reading and server-side on AI requests; runtime-editable in `.env` |
+| OpenCode attachment | 20 MiB per item | Hard limit from OpenCode; larger sanitized artifacts can still be scanned/redacted/downloaded locally |
+| Question length | 4,000 characters | Server-enforced |
+| Request body | ~4× attachment limit + 1 MB | Streaming read cap; rejects oversized bodies with 413 |
+| Custom rules | 20 rules; pattern ≤ 300 chars | Nested quantifiers, doubled quantifiers and backreferences rejected; flags limited to `dgimsuvy` |
+| Findings | 5,000 per scan | Extra matches beyond the cap produce a warning |
+| AI requests | `AI_RATE_LIMIT_PER_MINUTE` (default 20) | In-memory per-client sliding window |
+| AI answer timeout | `AI_TIMEOUT_MS` (default 120s, max 300s) | Server-side timeout; SSE keepalive ping events are sent every 15s; proxy timeouts should exceed the AI timeout |
+| Sanitized artifact retention | 60 minutes (1–10080) | Workspace cleanup; OpenCode history retention is separate |
+
+### Redaction limits
+
+- Redaction is **best-effort**. Pattern and entropy scanners can miss unknown formats, data outside scanned text, binary payloads or secrets transformed in ways not modelled. Review the exact sanitized output.
+- HAR/JSON redaction re-serializes the parsed document; output remains valid JSON but whitespace/formatting may change. Log redaction preserves line counts and surrounding text, including preserving newline count inside multiline PEM blocks (following lines become blank).
+- Entropy findings are medium confidence by design; lower thresholds catch more unknown tokens with more false positives. Payment cards (Luhn) and SSN-shaped strings are always detected; optional PII categories (emails/usernames/IPs/hostnames) follow policy toggles.
+- False positives can be explicitly allowlisted by salted SHA-256 hash (`sha256("ruleId\nrawValue")`). Hashes are not raw secrets, but low-entropy values could theoretically be guessed offline from a hash; treat allowlists and audit fingerprints as sensitive metadata. They are not logged or sent to the model.
+- Manual edits are re-scanned in the Worker and again by the server gate; the server gate does not blindly trust client findings or audit counts.
+
+### Container and supply-chain hardening
+
+- App and OpenCode images: non-root UID/GID `1000` at runtime, read-only root filesystems, `/tmp` tmpfs with `noexec,nosuid,nodev`, all Linux capabilities dropped, `no-new-privileges`, PID/memory limits, log rotation.
+- App port binds to `127.0.0.1` by default; OpenCode has no published port. Both use the same UID so the shared sanitized workspace volume works without world-readable files (artifact files are mode `0600`, directories `0700`).
+- Security headers on static and API responses: strict CSP (`default-src 'self'`, `script-src 'self'`, `connect-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'none'`, `worker-src 'self'`), HSTS, `nosniff`, frame denial, no-referrer, permissions policy, COOP/COEP/CORP. Static paths reject traversal and non-GET/HEAD methods.
+- Runtime dependencies are limited to React/React DOM; the production server is bundled and uses Node 24 built-ins. `package-lock.json` is committed; CI runs `npm ci`, `npm audit --omit=dev --audit-level=high`, typecheck, ESLint, Vitest coverage, build, Gitleaks, CodeQL, Playwright tests, Trivy `HIGH,CRITICAL` scans with `ignore-unfixed` and `scanners: vuln`, and a hardened-container smoke test. Workflows pin actions to commit SHAs; publish builds multi-arch images with provenance/SBOM and keyless cosign signatures.
+- OpenCode image is pinned to `ghcr.io/anomalyco/opencode:2.7.0` by digest and copies a deny-all managed config.
+
+## Threat model summary
+
+| Risk | Mitigation |
+| --- | --- |
+| Raw secret reaches model via UI | Preview/send locked until high-confidence findings are reviewed; high-confidence keep disabled; typed placeholders; lockstep Worker redaction |
+| Malicious/compromised browser bypasses UI | Server re-scans artifact with shared scanner, verifies hash/format/approval/size/model, rejects remaining high-confidence findings unless allowlisted |
+| Original file leaks to backend or OpenCode | Original never leaves browser Worker; backend receives only approved sanitized artifact; OpenCode volume contains only sanitized artifacts; originals never mounted |
+| Model/tools read other files or the host | OpenCode has no published port, separate container, read-only rootfs, tools denied by managed config, cwd `/workspace`; only sanitized workspace + its own data volume mounted |
+| Prompt injection in evidence | Fixed preamble treats evidence as untrusted data; tools denied; plain-text answers; deterministic findings remain primary |
+| Secret in logs/audit/DB/console | Server logs method/path/status/duration only; gate error bodies contain type counts only; audit/DB store counts/rules/hashes only; no content logging; browser never logs secrets |
+| API key theft / exposure | `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` server-side env only; browser uses same-origin API; CSP blocks external origins; keys never returned by proxied catalog/usage |
+| Path traversal / unsafe filenames | Basename sanitization, allowed extensions, control-char stripping, generated approval UUID directories, workspace root confinement, no-overwrite/symlink-safe file creation |
+| Oversized input / DoS / cost | Browser and server upload caps, streaming body limit, 20 MiB attachment cap, rate limits, request timeout, question length, custom-regex safety checks, container resource limits |
+| Cross-site request abuse | No CORS allowance; POST/DELETE same-origin + `Sec-Fetch-Site` checks; no cookies; restrictive CSP; put shared deployments behind TLS/auth proxy |
+| Session/context retention | Sanitized workspace cleanup timer; explicit delete in History removes app metadata + audit + OpenCode session; document OpenCode data volume retention |
+| Demo data exposure | Demo uses synthetic fixtures and fictional catalog/usage/history; simulated AI; artifact content omitted from demo requests; no external calls |
+| Supply chain compromise | Minimal runtime dependencies, lockfile, pinned actions and images, SBOM/provenance, Trivy, Gitleaks, CodeQL, cosign |
+
+## Out of scope
+
+- Real credentials in uploaded evidence. That is expected input; the product provides deterministic redaction and a review gate, but the operator must handle the original file and dispose of it safely.
+- False positives/negatives from pattern, entropy or PII detection.
+- Attacks requiring control of the user's machine, browser profile, clipboard or the OpenCode host/volumes.
+- Availability under a denial-of-service attack; put shared deployments behind an authenticated, rate-limited proxy.
+- Verifying the truth of a model's answer; answers are untrusted analysis of sanitized evidence, not verified root causes.
+- OpenCode itself or third-party inference providers (report upstream vulnerabilities to their projects; keep the pinned image updated).
+
+## Operator recommendations
+
+- Keep the app bound to loopback or a private network; put TLS and authentication in front for any shared deployment.
+- For a public/internal demo, run a separate instance with `DEMO_MODE=true`, `AI_ENABLED=false` and an empty `OPENCODE_API_KEY`.
+- Generate a long random `OPENCODE_PASSWORD`; never reuse another password. Keep `.env` mode `0600`.
+- Use a Go key scoped to the intended workspace; rotate it if the host is compromised.
+- Review `DEMO_MODE`, `MAX_UPLOAD_MB`, `SANITIZED_RETENTION_MINUTES` and `APP_PUBLIC_ORIGIN` before exposing the app.
+- Pin images by digest for production; rebuild/redeploy after base-image or dependency security updates.
+- Back up only if you need OpenCode conversation history; app metadata/audit volume contains only metadata and hashes.
+- Delete sessions from the History panel or drop the `opencode-data` volume when history is no longer needed.

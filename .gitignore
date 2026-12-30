@@ -33,13 +33,17 @@ Thumbs.db
 *~
 
 # ---------------------------------------------------------------------------
-# Logs and coverage
+# Logs, coverage and test artifacts
 # ---------------------------------------------------------------------------
 *.log
 .coverage
 .coverage.*
 htmlcov/
 coverage.xml
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
 
 # ---------------------------------------------------------------------------
 # Python

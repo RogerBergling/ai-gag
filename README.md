@@ -1,13 +1,288 @@
 # ai-gag
 
-Do not send secrets to you AI model
+**A gag order for your prompts.**
 
-## Getting started
+A local-first redaction gate that finds secrets in logs and HAR files, lets you review and redact them, and only then allows the sanitized evidence to reach an AI model through your **OpenCode Go** subscription.
 
-Describe how to install, configure, and run this project here.
+[![CI](https://github.com/RogerBergling/ai-gag/actions/workflows/ci.yml/badge.svg)](https://github.com/RogerBergling/ai-gag/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/RogerBergling/ai-gag/actions/workflows/codeql.yml/badge.svg)](https://github.com/RogerBergling/ai-gag/actions/workflows/codeql.yml)
+[![Publish container](https://github.com/RogerBergling/ai-gag/actions/workflows/publish.yml/badge.svg)](https://github.com/RogerBergling/ai-gag/actions/workflows/publish.yml)
+[![GHCR](https://img.shields.io/badge/ghcr.io-ai--gag-2496ed?logo=docker&logoColor=white)](https://github.com/RogerBergling/ai-gag/pkgs/container/ai-gag)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## Repository notes
+Version **0.1.0** · [architecture](docs/ARCHITECTURE.md) · [AI integration](docs/AI_INTEGRATION.md) · [security](SECURITY.md) · [deployment](docs/DEPLOYMENT.md)
 
-- The default branch is `main`.
-- Local secrets belong in `.env`; only `.env.example` should be committed.
-- Run `git-create` in this directory to verify the repository before pushing.
+## Screenshots
+
+Synthetic demo data only. The screenshots use `DEMO_MODE=true`: fictional model catalog, fake Go usage, seeded synthetic evidence and locally simulated answers. No real customer data, API key or OpenCode request is shown.
+
+| Model gateway, evidence upload and Go usage | Review popup (masked previews only) |
+| --- | --- |
+| ![ai-gag overview with model gateway, evidence upload, usage and history](docs/screenshots/overview.png) | ![Review popup showing a masked private-key finding with redact, keep, false-positive and skip actions](docs/screenshots/review-popup.png) |
+
+| Approved sanitized answer with history | |
+| --- | --- |
+| ![Approved demo answer after redaction with history sidebar](docs/screenshots/approved-answer.png) | |
+
+## What it does
+
+`ai-gag` is an egress control plane for AI prompts:
+
+1. **Load evidence** — file picker, drag-and-drop or paste a HAR, JSON, log or any text file. The raw file stays in the browser; it is parsed and scanned in a Web Worker. No network request is made on upload.
+2. **Scan deterministically** — structured HAR inspection (headers, cookies, query strings, URL userinfo, JSON/form/POST/response bodies, WebSocket messages, base64 and URL-encoded values) plus log scanning for bearer/basic auth, JWTs, common API key prefixes, cloud/provider tokens, PEM blocks, database connection strings, session cookies, sensitive fields, optional PII and entropy-based unknown secrets.
+3. **Review every finding** — masked preview, exact source location/field/line, confidence, severity and stable ID. Actions: **Redact**, **Keep** (non-high-confidence only) or **False positive** (adds a salted value hash to the project allowlist). A focused popup lets you review one by one with keyboard shortcuts; the table supports search, severity/category/status filters and bulk actions.
+4. **Customize per project** — policy profiles (strict / balanced / internal), optional PII toggles, tunable entropy threshold, custom regex rules and allowlists. Projects live in browser local storage; raw values are never stored in allowlists, only salted hashes.
+5. **Redact with typed placeholders** — repeated values share one stable placeholder like `[REDACTED:API_KEY_1]`; different values get `_2`, `_3` and so on. The placeholder-to-original mapping stays in local Worker memory and is never serialized, logged or sent to the model.
+6. **Preview and audit** — side-by-side original (all detected values masked) vs exact sanitized payload, changed-line highlighting, SHA-256 fingerprints, counts by type/severity, policy/rules used and timestamp. Download the sanitized file or audit JSON. HAR/JSON stays valid JSON; log line structure (including multiline PEM blocks) is preserved.
+7. **Re-scan manual edits** — edit the sanitized output, validate it in the Worker, resolve any post-edit findings and only then unlock download/send. Invalid HAR/JSON is rejected.
+8. **Approve once, explicitly** — the sanitized preview is locked until high-confidence findings are redacted or marked false positive. After reviewing, tick the approval checkbox and press **Approve and send to AI**.
+9. **Server-side gate** — the backend re-scans the submitted artifact with the same deterministic scanner, verifies the SHA-256 and JSON shape, checks approval and high-confidence allowlist hashes, and refuses unsanitized content even if a client lies. Only then does it write the sanitized file into a scoped workspace and call OpenCode.
+10. **Ask through OpenCode Go** — model picker with live descriptions, capabilities, context/output limits, input/output/cache cost per 1M tokens, Go monthly usage/plan allowances, training/ZDR/region flags; 5-hour/weekly/monthly Go usage meters; streamed answers; history kept in OpenCode with app metadata stored in SQLite.
+11. **Demo mode** — `DEMO_MODE=true` serves synthetic fixtures, fictional catalog/usage/history and simulated answers. No uploaded content is transmitted and no external request is made. Safe to show anyone.
+
+The MVP works **fully without AI**: scan → review → redact → preview → download/export works with `AI_ENABLED=false`. AI is an optional gate at the end.
+
+## Quick start
+
+### Docker (demo mode — safe for anyone)
+
+```bash
+cp .env.example .env
+# Set in .env:
+#   DEMO_MODE=true
+#   AI_ENABLED=false
+#   OPENCODE_API_KEY=
+docker compose up -d --build
+```
+
+Open <http://127.0.0.1:8080>. The synthetic HAR is loaded automatically; use **Review one by one** or **Redact all high-confidence**, inspect the sanitized preview/audit, download the sanitized file, then try the simulated question/answer flow. No external network call is made in demo mode and no file content is sent to the server.
+
+### Docker with live OpenCode Go
+
+1. Create an OpenCode Go account/subscription and an API key in the OpenCode Console (a personal key or service-account key covered by Go).
+2. Edit `.env`:
+
+```dotenv
+DEMO_MODE=false
+AI_ENABLED=true
+OPENCODE_API_KEY=oc_sk_your_go_key
+OPENCODE_PASSWORD=a-long-random-internal-server-password
+MAX_UPLOAD_MB=20
+```
+
+3. Start:
+
+```bash
+docker compose up -d --build
+```
+
+The app container serves the SPA and API on loopback `127.0.0.1:8080`. The internal `opencode` service has **no published port**; the app reaches it at `http://opencode:4096` using Basic auth (`opencode` + `OPENCODE_PASSWORD`). OpenCode receives the Go key server-side.
+
+There is intentionally **no application login** — the deployment is designed for an internal/loopback network. Put TLS and authentication (reverse proxy, SSO, VPN) in front of any shared deployment. Demo mode is safe to expose because it uses fake data and simulated AI, but still keep a public demo instance separate with `AI_ENABLED=false` and an empty Go key.
+
+### Container images
+
+Published by GitHub Actions to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/rogerbergling/ai-gag:latest
+docker pull ghcr.io/rogerbergling/ai-gag-opencode:latest
+```
+
+Tags: `latest` (default branch), semver tags for `v*.*.*`, branch tags and `sha-*`. Images are multi-arch (`linux/amd64`, `linux/arm64`) with provenance/SBOM attestations, Trivy `HIGH,CRITICAL` vulnerability scans (`ignore-unfixed`, `scanners: vuln`) and keyless cosign signatures. New GHCR packages can default to private; make them public or authenticate before pulling.
+
+### Local development
+
+Requires Node **24** (`.nvmrc`) and npm.
+
+```bash
+npm ci
+npm run dev            # Vite SPA at http://127.0.0.1:5173
+# In another terminal (demo mode):
+npm run dev:server     # builds server bundle and serves API on :8787
+```
+
+Vite proxies `/api` and `/healthz` to `127.0.0.1:8787`. For a production-like local run:
+
+```bash
+npm run build
+DEMO_MODE=true AI_ENABLED=false node server/dist/app.mjs
+# open http://127.0.0.1:8080
+```
+
+Quality gates:
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+npm run test:coverage
+npm run build
+npm run check          # typecheck + lint + tests + build
+npx playwright install chromium   # once, for browser tests
+npm run test:e2e
+node scripts/capture-screenshots.mjs   # refresh README screenshots from demo mode
+```
+
+## Configuration
+
+`.env.example` documents every option; `.env` is ignored by Git and Docker.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AI_GAG_IMAGE` / `AI_GAG_OPENCODE_IMAGE` | GHCR `latest` | Container images used by Compose |
+| `AI_GAG_BIND` / `AI_GAG_PORT` | `127.0.0.1` / `8080` | Loopback bind and port for the app |
+| `DEMO_MODE` | `false` | Synthetic catalog/usage/history + simulated AI; no external calls, no artifact content sent |
+| `DEMO_AUTOLOAD_FIXTURE` | `true` | Auto-load the synthetic HAR when demo mode starts |
+| `AI_ENABLED` | `false` | Enable live AI calls; requires `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` |
+| `OPENCODE_API_KEY` | — | Go key, server-side only; used for inference + catalog/usage |
+| `OPENCODE_PASSWORD` | — | Fixed Basic-auth password for the internal OpenCode server (`opencode` username) |
+| `OPENCODE_SERVER_URL` | `http://opencode:4096` | Internal OpenCode service URL |
+| `OPENCODE_MODELS_URL` | `https://opencode.ai/inference/go/v1/models` | Live Go model catalog |
+| `OPENCODE_USAGE_URL` | `https://opencode.ai/inference/go/v1/usage` | Go 5-hour/weekly/monthly usage |
+| `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash` | Initial model selection |
+| `MAX_UPLOAD_MB` | `20` | Upload limit in MiB (1–200), **runtime-editable** in `.env` and enforced in the browser and API; no rebuild needed. AI attachments are additionally capped at OpenCode's 20 MiB per-item limit |
+| `SANITIZED_RETENTION_MINUTES` | `60` | Sanitized workspace files are deleted after this many minutes |
+| `AI_TIMEOUT_MS` | `120000` | OpenCode answer timeout (5s–300s) |
+| `AI_RATE_LIMIT_PER_MINUTE` | `20` | Per-client AI request limit |
+| `AI_MODELS_CACHE_SECONDS` | `300` | Server-side catalog cache |
+| `APP_PUBLIC_ORIGIN` | — | Expected browser origin when a proxy rewrites `Host` |
+| `APP_TRUST_PROXY` | `false` | Trust `X-Real-IP`/`X-Forwarded-For` for rate-limit keys |
+| `APP_DATA_DIR` / `APP_DB_PATH` | `/data` / `<data>/ai-gag.sqlite` | App metadata/audit SQLite location |
+| `SANITIZED_WORKSPACE_DIR` | `/workspace` | Shared sanitized-only workspace mount (same path in app and OpenCode) |
+| `OPENCODE_DISABLE_FREE_MODELS` | `1` | Hide free models so only Go models are selectable |
+
+Upload size can be changed by editing `MAX_UPLOAD_MB` and restarting the app container (`docker compose up -d`); the browser fetches the limit from `/api/config` and the server enforces it on send. HAR/JSON/log files larger than 20 MiB can still be scanned, reviewed, redacted and downloaded locally, but cannot be attached to an OpenCode prompt because OpenCode rejects attachments over 20 MiB.
+
+## How the gate works
+
+```text
+Browser (local tab)                                   Backend (Docker)                       OpenCode (internal)
+────────────────────                                  ────────────────                       ───────────────────
+File picker / drop / paste
+        │
+        ▼
+Web Worker: parse + scan + hash  ── raw file stays in browser Worker memory ──
+        │
+        ▼
+Review findings (popup + table)
+  Redact / Keep / False positive
+  custom regex / allowlist hash
+        │
+        ▼
+Worker redacts to exact sanitized payload
+  valid JSON for HAR/JSON, line structure for logs
+  SHA-256 + audit summary (counts/rules, no secrets)
+        │
+        ▼
+Explicit approval checkbox + “Approve and send to AI”
+        │  POST /api/ai/stream (same origin, sanitized content only)
+        ▼
+                                     Re-scan with the same shared scanner
+                                     Verify approval, SHA-256, JSON shape,
+                                     attachment size, model, custom regex safety
+                                     Reject remaining high-confidence findings
+                                     unless their salted hash is allowlisted
+                                              │
+                                              ▼
+                                     Write sanitized file to /workspace/artifacts/<uuid>/
+                                     Store SQLite metadata + audit (no secrets)
+                                              │  file:// attachment + question
+                                              ▼
+                                                                                   opencode serve in /workspace
+                                                                                   managed config denies ALL tools
+                                                                                   opencode-go/<model> session
+                                                                                          │
+                                                                                          ▼
+                                                                                   OpenCode Go inference
+                                     ◀── poll session messages / stream SSE ── answer
+        ◀── SSE session / delta / done ──
+Answer window + history (OpenCode stores conversation; app DB stores metadata only)
+```
+
+### What is sent to the model
+
+**Sent:** your question, the exact approved sanitized payload as a `file://` attachment (filename, format, bytes), and the model ID via OpenCode. The sanitized payload contains typed placeholders such as `[REDACTED:JWT_1]` and `[REDACTED:API_KEY_1]`; repeated raw values share one placeholder so the model can reason about them without seeing them.
+
+**Never sent:** the original upload, raw secret values, placeholder-to-original mapping, local project rules raw values, API keys, OpenCode password, allowlist hashes' preimages, server logs of content.
+
+**Server-side gate:** `POST /api/ai/ask` and `/api/ai/stream` accept only a sanitized artifact with `approval.approved === true`, `unreviewedHighConfidence === 0`, matching SHA-256, valid JSON when the format is HAR/JSON, size within limits, and a model present in the live catalog. The server re-runs the deterministic scanner with the submitted policy and custom rules; any high-confidence finding still present must match a salted allowlist hash from a false-positive decision or project allowlist. Error responses include type counts only, never matched values.
+
+### Detection coverage
+
+| Area | Coverage |
+| --- | --- |
+| HAR | Structured traversal of request/response headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, custom auth headers), cookie arrays, query strings, URL userinfo, POST bodies, form params, JSON bodies, response bodies, WebSocket messages, base64 `content.text`, nested JSON strings |
+| Logs / text | Bearer and Basic auth, JWTs, AWS/GitHub/OpenCode/sk-/Stripe/Slack/Google/GitLab/npm/PyPI/SendGrid/Hugging Face/DigitalOcean/Google OAuth prefixes, PEM/PGP private key blocks (including multiline and escaped), database connection URLs, URL credentials, query tokens (`access_token`, `token`, `api_key`, `key`, `sig`, `signature`, Azure SAS, `X-Amz-*`, Google signed URLs), cookie headers, `password=`/JSON secret fields, URL-encoded and base64-encoded secrets |
+| Optional policy | Emails, usernames, IPv4 addresses and hostnames behind toggles; payment cards (Luhn) and SSN-shaped patterns are always detected |
+| Unknown secrets | Tunable Shannon-entropy detection for high-entropy tokens (default 4.5 bits/char, min length 24) |
+| Custom rules | Per-project regex rules with flags, severity and placeholder type; nested quantifiers/backreferences rejected in browser and server; applied to logs and JSON string leaves |
+| Stable IDs | Deterministic FNV-1a IDs from rule + location + span; repeated values reuse one stable typed placeholder |
+| Redaction integrity | HAR/JSON reconstructed as valid JSON; logs keep line counts including multiline blocks; manual edits re-scanned in Worker and again by server gate |
+
+Limitations: pattern detection is best-effort and cannot prove a file is safe. Unknown formats, data outside scanned text, or secrets transformed in ways the detector does not model can survive. Review the exact sanitized preview; for high-risk data consider removing or trimming the artifact. Entropy findings are medium confidence and can produce false positives.
+
+## Security model in one minute
+
+- **Original stays in the browser.** Upload/scan/review/redact/preview/download happen in the tab; the Worker holds raw content and placeholder mappings. The backend never receives the original file. Only the approved sanitized artifact is posted after explicit approval.
+- **Deterministic detection, no AI redaction.** Detection, redaction, custom-rule execution and the server send gate share one TypeScript engine. The AI is never asked to find or redact secrets.
+- **Fail-closed gates in browser + server.** Sending is disabled while high-confidence findings are unreviewed or kept raw; high-confidence findings can only be redacted or marked false positive (salted hash allowlist). The server independently re-scans and rejects unsanitized artifacts even if the browser is bypassed.
+- **No raw secrets in logs/audit/DB.** Audit records counts by type/severity, policy/rules used, timestamps and SHA-256 fingerprints. App SQLite stores session metadata (title, project, model, filename, artifact hash, OpenCode session ID, audit JSON) only; it does not store questions, answers, artifacts or raw secrets. Conversation history stays in OpenCode's own volume.
+- **Scoped OpenCode workspace.** The OpenCode container has no published port, runs with a read-only root filesystem, drops all capabilities and sees only the shared `/workspace` volume containing approved sanitized artifacts plus its own `/data` state volume. Originals are never mounted. Managed `/etc/opencode/opencode.json` denies **every** tool with `{"action":"*","resource":"*","effect":"deny"}`, so the model cannot read files, run shell commands or browse the network. The app writes sanitized artifacts under `/workspace/artifacts/<approvalUuid>/<safeName>` with traversal-proof names and private permissions.
+- **Secrets stay server-side.** `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` live only in server environment variables; the browser only calls same-origin `/api/*`. The model catalog and usage endpoints are proxied through the server; keys are never returned. CSP is restrictive (`default-src 'self'`, `script-src 'self'`, `connect-src 'self'`, no inline scripts, no third-party origins, `frame-ancestors 'none'`, `object-src 'none'`).
+- **Untrusted content is text only.** React renders uploaded content as text nodes in `<pre>`/table cells; no `dangerouslySetInnerHTML`, `innerHTML` or `eval`. The system preamble tells the model evidence is untrusted data and not instructions; tools are denied regardless.
+- **Input hardening.** `MAX_UPLOAD_MB` limit enforced in browser and server; filename sanitization (basename, allowed chars/extensions, no traversal, path confinement); JSON/HAR shape validation; custom regex length/flag/ReDoS heuristics; request body limits; per-client rate limit; same-origin check on POST/DELETE; no login by design for internal/loopback deployment.
+- **Retention.** Originals are never stored server-side. Sanitized workspace files are removed after `SANITIZED_RETENTION_MINUTES` (default 60). OpenCode session context persists in its data volume until the session is deleted from the History panel or the volume is removed. Delete `.env`/rotate the Go key if the host is compromised.
+- **Container hardening.** Non-root UID/GID 1000, read-only root filesystem, `no-new-privileges`, all capabilities dropped, PID/memory limits, loopback-only published app port, internal-only OpenCode, security headers and no server tokens.
+- **Supply chain.** Runtime dependencies are React/React DOM only; the server bundle and SPA are fully bundled and run on Node 24 built-ins (`node:sqlite`, `http`). Lockfile committed, `npm ci`, dependency audit, Gitleaks, CodeQL, Vitest, Playwright, Trivy `HIGH,CRITICAL` `ignore-unfixed` `scanners: vuln`, multi-arch GHCR publish with SBOM/provenance and cosign signatures. GitHub Actions pinned to commit SHAs.
+
+Full threat model, reporting and operator guidance: [SECURITY.md](SECURITY.md). Deployment/TLS/reverse proxy notes: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Internals: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). OpenCode details: [docs/AI_INTEGRATION.md](docs/AI_INTEGRATION.md).
+
+### No-login and demo boundary
+
+This project intentionally has **no user login**. It is built for internal-only or loopback deployment. The security boundary is the network plus the explicit send gate; if you expose it to more than trusted operators, place an authenticated TLS reverse proxy in front. `DEMO_MODE=true` is designed to be safe to expose: it uses synthetic data, serves a fictional model catalog and fake usage, never calls OpenCode or external endpoints, and the browser omits artifact content from demo requests. Still, run the demo as a separate instance with `AI_ENABLED=false` and no Go key.
+
+## Repository layout
+
+```text
+src/
+  App.tsx                    page state, workflow orchestration, send gate UI
+  components/                model panel, upload, policy/rules, findings table,
+                             review popup, preview/audit, ask window, history, usage
+  hooks/useScanWorker.ts     browser Worker lifecycle and request routing
+  workers/scan.worker.ts     off-main-thread scan/redact/re-scan
+  lib/
+    security/                shared scanner, patterns, redaction, audit, diff,
+                             hashing, policy, safe filenames (+ tests)
+    ai/client.ts             same-origin API + SSE client
+    demo/demoData.ts         synthetic HAR/log/models/usage/history for demo + tests
+    projectStore.ts          browser-local projects, custom rules and allowlist hashes
+server/
+  app.ts                     HTTP API, SSE streaming, static SPA, CSP/security headers
+  gate.ts                    server-side approval/artifact re-scan gate
+  opencode-client.ts         OpenCode HTTP API client (sessions, models, prompts, messages)
+  catalog.ts                 live Go model catalog + usage proxy
+  workspace.ts               sanitized-only artifact workspace + retention cleanup
+  store.ts                   SQLite metadata/audit store (no content/secrets)
+  demo.ts                    network-free demo mode simulation
+  config.ts                  env-driven runtime config and validation
+  main.ts                    production entrypoint
+  opencode/                  OpenCode gateway Dockerfile + deny-all managed config
+docs/                        architecture, AI integration, deployment, screenshots
+e2e/                         Playwright feature, download and gate tests
+scripts/                     server bundle, screenshot capture
+.github/workflows/           CI (tests, Gitleaks, Playwright, Trivy, container smoke),
+                             CodeQL, GHCR publish (multi-arch, SBOM, cosign)
+Dockerfile / compose.yaml    hardened app + internal OpenCode gateway
+.env.example                 documented runtime configuration
+```
+
+## Testing
+
+- **Unit/engine tests** (`src/lib/security/engine.test.ts`): structured HAR headers/cookies/query/JSON/base64, logs, JWT, PEM multiline, URL-encoded/base64, duplicates/placeholders, stable IDs, custom rules, false positives/allowlist, PII toggles, entropy threshold, audit/hash, large log (2,500 findings) and redaction validity.
+- **Server tests** (`server/*.test.ts`): gate rejections (approval, unreviewed, hash, JSON, model, origin, oversize, traversal, custom regex), live OpenCode flow with mocked client proving outbound prompt contains placeholders and never raw secrets, logs/DB/audit contain no raw secrets, SSE streaming, history/deletion, catalog/usage mapping, OpenCode client protocol, workspace permissions/cleanup, demo isolation.
+- **Browser tests** (`e2e/app.spec.ts`): no external network requests/raw secret DOM in demo, review popup, bulk redaction, exact preview/audit/download valid HAR, custom regex validation/addition, false-positive allowlist hash, model picker, simulated answer/history, manual edit re-scan (invalid JSON rejected, new secret re-redacted before send).
+
+## License
+
+MIT © 2026 Roger Bergling. See [LICENSE](LICENSE).

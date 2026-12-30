@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1.7
+
+# ---- Build -----------------------------------------------------------------
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build
+
+WORKDIR /app
+ENV CI=true
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY . .
+RUN npm run build
+
+# ---- Runtime ---------------------------------------------------------------
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
+
+LABEL org.opencontainers.image.title="ai-gag" \
+      org.opencontainers.image.description="Local-first redaction gate for prompts sent to AI models" \
+      org.opencontainers.image.source="https://github.com/RogerBergling/ai-gag" \
+      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.vendor="Roger Bergling"
+
+ENV NODE_ENV=production \
+    TZ=UTC
+
+# Patch base OS packages, then prepare writable non-root runtime directories.
+RUN apk upgrade --no-cache \
+    && mkdir -p /app /data/db /workspace/artifacts \
+    && chown -R 1000:1000 /app /data /workspace \
+    && touch /data/.keep /data/db/.keep /workspace/.keep /workspace/artifacts/.keep \
+    && chown 1000:1000 /data/.keep /data/db/.keep /workspace/.keep /workspace/artifacts/.keep
+
+COPY --from=build --chown=1000:1000 /app/dist /app/dist
+COPY --from=build --chown=1000:1000 /app/server/dist /app/server/dist
+COPY --from=build --chown=1000:1000 /app/package.json /app/package.json
+
+USER 1000:1000
+WORKDIR /app
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "server/dist/app.mjs"]

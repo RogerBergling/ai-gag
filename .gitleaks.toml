@@ -1,0 +1,22 @@
+[extend]
+useDefault = true
+
+# Synthetic fixtures intentionally contain fake secrets for demo mode and
+# redaction tests. Everything else in the repository is scanned with the
+# default Gitleaks ruleset.
+[allowlist]
+description = "Synthetic demo and test fixtures"
+paths = [
+  '''^src/lib/demo/demoData\.ts$''',
+  '''^src/lib/security/engine\.test\.ts$''',
+  '''^src/lib/security/utilities\.test\.ts$''',
+  '''^server/.*\.test\.ts$''',
+  '''^e2e/app\.spec\.ts$''',
+  '''^\.gitleaks\.toml$''',
+]
+regexes = [
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''sk-demo-0123456789abcdefghijklmnop''',
+  '''ghp_DEMO1234567890abcdefghijklmnopqrstuv''',
+  '''DEMO_SIGNATURE_FAKE_1234567890''',
+]

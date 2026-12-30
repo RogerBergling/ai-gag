@@ -1,0 +1,118 @@
+name: ai-gag
+
+# Run with:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# Demo mode (safe to show anyone; simulated answers, no external requests):
+#   set DEMO_MODE=true and AI_ENABLED=false in .env
+#
+# Live OpenCode Go gateway:
+#   set DEMO_MODE=false, AI_ENABLED=true, OPENCODE_API_KEY=... and a long
+#   OPENCODE_PASSWORD=... in .env, then restart.
+#
+# The original uploads never reach either container. Only the approved,
+# sanitized artifact is written to the shared sanitized-workspace volume, which
+# is the only evidence directory OpenCode can see. The managed opencode.json
+# denies every tool.
+
+services:
+  ai-gag:
+    image: ${AI_GAG_IMAGE:-ghcr.io/rogerbergling/ai-gag:latest}
+    build:
+      context: .
+    container_name: ai-gag
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      STATIC_DIR: /app/dist
+      APP_DATA_DIR: /data
+      APP_DB_PATH: /data/db/ai-gag.sqlite
+      SANITIZED_WORKSPACE_DIR: /workspace
+      OPENCODE_SERVER_URL: ${OPENCODE_SERVER_URL:-http://opencode:4096}
+    ports:
+      - "${AI_GAG_BIND:-127.0.0.1}:${AI_GAG_PORT:-8080}:8080"
+    volumes:
+      - ai-gag-data:/data
+      - sanitized-workspace:/workspace
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "1000:1000"
+    pids_limit: 128
+    mem_limit: 384m
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      opencode:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Internal-only OpenCode Go server. No published port. Its working directory
+  # is /workspace, and the managed /etc/opencode/opencode.json denies all tools.
+  opencode:
+    image: ${AI_GAG_OPENCODE_IMAGE:-ghcr.io/rogerbergling/ai-gag-opencode:latest}
+    build:
+      context: ./opencode
+    container_name: ai-gag-opencode
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOME: /data
+      XDG_DATA_HOME: /data/.local/share
+      XDG_CONFIG_HOME: /data/.config
+      XDG_STATE_HOME: /data/.local/state
+      XDG_CACHE_HOME: /data/.cache
+      OPENCODE_DISABLE_FREE_MODELS: "1"
+    volumes:
+      - opencode-data:/data
+      - sanitized-workspace:/workspace
+    working_dir: /workspace
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "1000:1000"
+    pids_limit: 128
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "(wget -qO- http://127.0.0.1:4096/api/info 2>/dev/null || true) | grep -Eq 'UnauthorizedError|version'"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ai-gag-data:
+  opencode-data:
+  sanitized-workspace:

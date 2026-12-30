@@ -1,0 +1,195 @@
+import { expect, test } from '@playwright/test'
+import fs from 'node:fs/promises'
+
+const DEMO_SECRETS = [
+  'sk-demo-0123456789abcdefghijklmnop',
+  'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vLXVzZXIiLCJyb2xlIjoiYWRtaW4ifQ.DEMO_SIGNATURE_FAKE_1234567890',
+  'DemoPassword!42',
+  'DEMO_SESSION_COOKIE_9f8e7d6c5b4a',
+]
+
+test('demo auto-loads synthetic evidence without external network calls or raw secret rendering', async ({ page, baseURL }) => {
+  const external: string[] = []
+  page.on('request', (request) => {
+    const url = request.url()
+    if (!url.startsWith('http://127.0.0.1:4173') && !url.startsWith('http://localhost:4173')) external.push(url)
+  })
+  const consoleErrors: string[] = []
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => consoleErrors.push(error.message))
+
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'ai-gag' })).toBeVisible()
+  await expect(page.getByText('DEMO MODE · simulated')).toBeVisible()
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+  await expect(page.locator('.summary-strip')).toContainText('35')
+  await expect(page.locator('.locked-preview')).toBeVisible()
+  await expect(page.getByRole('button', { name: /Download sanitized/ })).toBeDisabled()
+  await expect(page.locator('.diff-table')).toHaveCount(0)
+
+  const bodyText = await page.locator('body').innerText()
+  for (const secret of DEMO_SECRETS) expect(bodyText).not.toContain(secret)
+  expect(external).toEqual([])
+  expect(consoleErrors).toEqual([])
+  expect(baseURL).toBeTruthy()
+})
+
+test('uploading a log fixture via the file picker scans locally and lists structured findings', async ({ page }) => {
+  const fixturePath = '/tmp/ai-gag-e2e-upload.log'
+  await fs.writeFile(
+    fixturePath,
+    [
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1cGxvYWQtdGVzdCJ9.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo',
+      'password=upload-secret-value',
+      'aws=AKIAIOSFODNN7EXAMPLE',
+      'email=upload.user@example.com',
+    ].join('\n'),
+    'utf8',
+  )
+  try {
+    await page.goto('/')
+    await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+    await page.locator('input[type="file"]').setInputFiles(fixturePath)
+    await expect(page.locator('.file-name')).toContainText('ai-gag-e2e-upload.log')
+    await expect(page.locator('.findings-table')).toContainText('JSON Web Token')
+    await expect(page.locator('.findings-table')).toContainText('AWS access key ID')
+    await expect(page.locator('.locked-preview')).toBeVisible()
+    const bodyText = await page.locator('body').innerText()
+    expect(bodyText).not.toContain('upload-secret-value')
+    expect(bodyText).not.toContain('AKIAIOSFODNN7EXAMPLE')
+  } finally {
+    await fs.rm(fixturePath, { force: true })
+  }
+})
+
+test('review popup, bulk redaction, audit summary, exact sanitized preview and download', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+
+  // Review one-by-one popup.
+  await page.getByRole('button', { name: /Review one by one/ }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByText('Masked preview')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: /^Redact/ }).first()).toBeVisible()
+  await dialog.getByRole('button', { name: /^Redact/ }).first().click()
+  await expect(page.locator('.summary-strip')).toContainText('1')
+  await dialog.getByRole('button', { name: /Close review|Continue to full list/ }).first().click()
+  await expect(dialog).toHaveCount(0)
+
+  // Bulk redact all high-confidence findings and unlock the preview.
+  await page.getByRole('button', { name: /Redact all high-confidence/ }).click()
+  await expect(page.locator('.diff-table')).toBeVisible()
+  await expect(page.locator('.locked-preview')).toHaveCount(0)
+  await expect(page.locator('.audit-box')).toContainText('Sanitized artifact SHA-256')
+  await expect(page.getByRole('button', { name: /Download sanitized/ })).toBeEnabled()
+
+  const sanitizedText = await page.locator('.diff-right').allInnerTexts()
+  const sanitized = sanitizedText.join('\n')
+  expect(sanitized).toContain('[REDACTED:')
+  for (const secret of DEMO_SECRETS) expect(sanitized).not.toContain(secret)
+  const pageText = await page.locator('body').innerText()
+  for (const secret of DEMO_SECRETS) expect(pageText).not.toContain(secret)
+
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: /Download sanitized/ }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('checkout_demo.redacted.har')
+  const filePath = await download.path()
+  const downloaded = await fs.readFile(filePath as string, 'utf8')
+  expect(() => JSON.parse(downloaded)).not.toThrow()
+  for (const secret of DEMO_SECRETS) expect(downloaded).not.toContain(secret)
+  expect(downloaded).toContain('[REDACTED:')
+})
+
+test('custom regex rule, false-positive allowlist, model selection and demo chat history', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+
+  // Model picker updates live description/cost details.
+  await page.getByLabel('Choose AI model').selectOption('kimi-k3')
+  await expect(page.locator('.model-detail')).toContainText('Kimi K3')
+  await expect(page.locator('.model-detail')).toContainText('opencode-go/kimi-k3')
+  await expect(page.locator('.model-detail')).toContainText('Input / 1M')
+  await expect(page.locator('.model-detail')).toContainText('Go monthly usage')
+
+  // Load the synthetic log via demo fixture button.
+  await page.getByRole('button', { name: 'Load synthetic log' }).click()
+  await expect(page.locator('.file-name')).toContainText('gateway.demo.log')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+
+  // Invalid custom regex is rejected client-side.
+  await page.locator('details.collapsible', { hasText: 'Custom regex rules' }).locator('summary').click()
+  await page.getByLabel('Rule name').fill('Bad rule')
+  await page.getByLabel('Regex pattern').fill('(a+)+')
+  await page.getByRole('button', { name: /Add & re-scan/ }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Nested quantifiers' })).toBeVisible()
+
+  // Valid custom regex rule is added and re-scans the log.
+  await page.getByLabel('Regex pattern').fill('hooks\\.demo\\.example')
+  await page.getByLabel('Placeholder type').fill('HOOK_HOST')
+  await page.getByRole('button', { name: /Add & re-scan/ }).click()
+  await expect(page.locator('.rule-item')).toContainText('hooks\\.demo\\.example')
+  await expect(page.locator('.category-chips')).toContainText('Custom')
+  await expect(page.locator('.findings-table')).toContainText('[REDACTED:HOOK_HOST_')
+
+  // Mark an email finding as a false positive; a salted hash is allowlisted locally.
+  await page.getByRole('button', { name: /Review one by one/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: /False positive/ }).first().click()
+  await dialog.getByRole('button', { name: /Close review|Continue to full list/ }).first().click()
+  await expect(page.locator('.summary-strip')).toContainText('1')
+  await page.locator('details.collapsible', { hasText: 'Allowlist' }).locator('summary').click()
+  await expect(page.locator('.allowlist li')).toHaveCount(1)
+  const allowlistText = await page.locator('.allowlist').innerText()
+  expect(allowlistText).not.toContain('demo.customer@example.com')
+
+  // Redact all high-confidence, approve and send to the demo simulator.
+  await page.getByRole('button', { name: /Redact all high-confidence/ }).click()
+  await expect(page.locator('.diff-table')).toBeVisible()
+  await page.locator('.question-input').fill('What happened in this synthetic gateway log?')
+  await page.locator('.approval-check input').check()
+  const send = page.getByRole('button', { name: /Approve and send to AI/ })
+  await expect(send).toBeEnabled()
+  await send.click()
+  await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
+  await expect(page.locator('.chat-user')).toContainText('What happened in this synthetic gateway log?')
+
+  // History gains a new session and can load the seeded demo session.
+  await expect(page.locator('.history-item')).toHaveCount(3)
+  await page.locator('.history-main').last().click()
+  await expect(page.locator('.chat-message')).toHaveCount(2)
+})
+
+test('manual edit must be re-scanned before send; invalid JSON is rejected and raw secrets are re-redacted', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+  await page.getByRole('button', { name: /Redact all high-confidence/ }).click()
+  await expect(page.locator('.diff-table')).toBeVisible()
+
+  await page.getByRole('button', { name: /Edit output/ }).click()
+  const editor = page.getByLabel('Edit sanitized output')
+  await expect(editor).toBeVisible()
+
+  // Break JSON and try to validate: re-scan rejects invalid HAR/JSON.
+  await editor.fill('{"log": {"entries": [')
+  await page.getByRole('button', { name: /Validate & re-scan/ }).click()
+  await expect(page.locator('.manual-editor .notice-danger')).toContainText('not valid JSON')
+  await expect(page.locator('.send-btn')).toBeDisabled()
+  await expect(page.getByRole('button', { name: /Download sanitized/ })).toBeDisabled()
+
+  // A valid manual edit containing a new secret is re-scanned and redacted by the worker.
+  await editor.fill('{"note":"token=sk-demo-0123456789abcdefghijklmnop"}')
+  await page.getByRole('button', { name: /Validate & re-scan/ }).click()
+  await expect(page.locator('.manual-editor .notice-good')).toContainText('re-scanned clean')
+  await expect(page.locator('.rescan-findings')).toContainText('[REDACTED:API_KEY_')
+  await expect(page.locator('.manual-editor')).not.toContainText('sk-demo-0123456789abcdefghijklmnop')
+  await expect(page.getByRole('button', { name: /Download sanitized/ })).toBeEnabled()
+
+  await page.locator('.question-input').fill('Review the manually edited payload.')
+  await page.locator('.approval-check input').check()
+  await page.getByRole('button', { name: /Approve and send to AI/ }).click()
+  await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
+})

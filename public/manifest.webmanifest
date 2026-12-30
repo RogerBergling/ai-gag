@@ -1,0 +1,17 @@
+{
+  "name": "ai-gag — A gag order for your prompts.",
+  "short_name": "ai-gag",
+  "description": "Local-first redaction gate for logs and HAR files before AI analysis.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0f15",
+  "theme_color": "#0a0f15",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
