@@ -116,3 +116,14 @@ volumes:
   ai-gag-data:
   opencode-data:
   sanitized-workspace:
+
+# Use an explicit non-overlapping subnet instead of Docker's default address
+# pools. On hosts with many Docker networks the default pools can be exhausted
+# ("all predefined address pools have been fully subnetted"). Override
+# AI_GAG_SUBNET in .env if 192.0.2.0/24 overlaps your environment.
+networks:
+  default:
+    ipam:
+      driver: default
+      config:
+        - subnet: ${AI_GAG_SUBNET:-192.0.2.0/24}

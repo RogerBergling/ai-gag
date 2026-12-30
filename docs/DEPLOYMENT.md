@@ -61,6 +61,23 @@ OPENCODE_API_KEY=
 
 The app serves synthetic fixtures, fictional model catalog/usage, seeded fake history and simulated answers. No uploaded content leaves the browser to the backend in demo mode (artifact content is omitted from demo AI requests; the demo endpoint only receives metadata/question/audit counts). You can run only the app container for a demo if you prefer; the compose stack still starts OpenCode internally without a key, but it is never called.
 
+## Troubleshooting
+
+### `all predefined address pools have been fully subnetted`
+
+Docker has run out of address space in its default network pools (common on hosts with many old Compose projects). The Compose file requests an explicit subnet (`AI_GAG_SUBNET`, default `192.0.2.0/24`) so it no longer depends on the default pools. If that CIDR is already used on your host, either free unused Docker networks or choose a free CIDR:
+
+```bash
+docker network ls
+# Review first; prune only removes networks not used by any container:
+docker network prune
+# Or choose a free private CIDR and set it in .env, then restart:
+# AI_GAG_SUBNET=192.0.2.0/24
+docker compose up -d
+```
+
+If Docker reports a subnet overlap, pick another non-overlapping CIDR (for example a free `/24` in `10.x`, `172.x` outside used ranges, or another RFC 5737 range) and update `AI_GAG_SUBNET` in `.env`.
+
 ## Data and retention
 
 | Data | Location | Retention |

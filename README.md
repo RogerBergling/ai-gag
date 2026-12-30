@@ -166,6 +166,7 @@ node scripts/capture-screenshots.mjs   # refresh README screenshots from demo mo
 | --- | --- | --- |
 | `AI_GAG_IMAGE` / `AI_GAG_OPENCODE_IMAGE` | GHCR `latest` | Container images used by Compose |
 | `AI_GAG_BIND` / `AI_GAG_PORT` | `127.0.0.1` / `8080` | Loopback bind and port for the app |
+| `AI_GAG_SUBNET` | `192.0.2.0/24` | Fixed Compose network subnet to avoid Docker default address-pool exhaustion; override if it overlaps your host |
 | `DEMO_MODE` | `false` | Synthetic catalog/usage/history + simulated AI; no external calls, no artifact content sent |
 | `DEMO_AUTOLOAD_FIXTURE` | `true` | Auto-load the synthetic HAR when demo mode starts |
 | `AI_ENABLED` | `false` | Enable live AI calls; requires `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` |
