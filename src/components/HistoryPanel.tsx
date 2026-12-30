@@ -1,4 +1,4 @@
-import type { SessionSummary } from '../lib/ai/types.ts'
+import { QUESTION_ONLY_FILE_NAME, type SessionSummary } from '../lib/ai/types.ts'
 import { formatNumber, relativeTime, shortHash } from '../lib/format.ts'
 import { Badge, Panel, Spinner } from './ui.tsx'
 import { Icon } from './Icon.tsx'
@@ -41,7 +41,7 @@ export function HistoryPanel({
       {error ? <div className="notice notice-warn compact">{error}</div> : null}
       {loading && sessions.length === 0 ? <Spinner label="Loading history…" /> : null}
       {sessions.length === 0 && !loading ? (
-        <p className="muted small">No sessions yet. Approve and send a sanitized artifact to start history.</p>
+        <p className="muted small">No sessions yet. Ask a question or approve and send a sanitized artifact to start history.</p>
       ) : (
         <ul className="history-list">
           {sessions.map((session) => {
@@ -57,12 +57,16 @@ export function HistoryPanel({
                   >
                     <span className="history-title">{session.title}</span>
                     <span className="history-meta">
-                      {session.fileName} · {relativeTime(session.updatedAt)}
+                      {session.fileName === QUESTION_ONLY_FILE_NAME ? 'question only' : session.fileName} · {relativeTime(session.updatedAt)}
                       {session.demo ? ' · demo' : ''}
                     </span>
-                    <span className="history-meta history-hash mono" title={`Approved artifact SHA-256: ${session.artifactSha256}`}>
-                      sha256:{shortHash(session.artifactSha256, 10)}
-                    </span>
+                    {session.artifactSha256 ? (
+                      <span className="history-meta history-hash mono" title={`Approved artifact SHA-256: ${session.artifactSha256}`}>
+                        sha256:{shortHash(session.artifactSha256, 10)}
+                      </span>
+                    ) : (
+                      <span className="history-meta">no file attachment</span>
+                    )}
                     {session.audit ? (
                       <span className="history-stats">
                         <Badge tone="neutral">{formatNumber(session.audit.counts.redacted)} redacted</Badge>

@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto'
 import { DEMO_HISTORY, DEMO_MODELS, DEMO_USAGE } from '../src/lib/demo/demoData.ts'
-import type { AiRequestPayload, AiStreamEvent, ChatMessage, SessionSummary, UsageResponse } from '../src/lib/ai/types.ts'
+import {
+  QUESTION_ONLY_FILE_NAME,
+  type AiRequestPayload,
+  type AiStreamEvent,
+  type ChatMessage,
+  type SessionSummary,
+  type UsageResponse,
+} from '../src/lib/ai/types.ts'
 import type { AuditSummary, AuditTypeCount, Severity } from '../src/lib/security/types.ts'
 import { stripControlChars } from '../src/lib/security/text.ts'
 import { HttpError } from './errors.ts'
@@ -141,29 +148,35 @@ function cleanText(value: unknown, max: number): string {
 }
 
 function buildDemoAudit(payload: AiRequestPayload, fileName: string, sha256: string): AuditSummary {
+  const questionOnly = fileName === QUESTION_ONLY_FILE_NAME
   const incoming = payload.audit
   const countsIn = incoming?.counts
   const counts = {
-    total: Number.isFinite(countsIn?.total) ? Math.max(0, Math.floor(Number(countsIn?.total))) : 0,
-    redacted: Number.isFinite(countsIn?.redacted) ? Math.max(0, Math.floor(Number(countsIn?.redacted))) : 0,
-    kept: Number.isFinite(countsIn?.kept) ? Math.max(0, Math.floor(Number(countsIn?.kept))) : 0,
-    falsePositive: Number.isFinite(countsIn?.falsePositive) ? Math.max(0, Math.floor(Number(countsIn?.falsePositive))) : 0,
+    total: !questionOnly && Number.isFinite(countsIn?.total) ? Math.max(0, Math.floor(Number(countsIn?.total))) : 0,
+    redacted:
+      !questionOnly && Number.isFinite(countsIn?.redacted) ? Math.max(0, Math.floor(Number(countsIn?.redacted))) : 0,
+    kept: !questionOnly && Number.isFinite(countsIn?.kept) ? Math.max(0, Math.floor(Number(countsIn?.kept))) : 0,
+    falsePositive:
+      !questionOnly && Number.isFinite(countsIn?.falsePositive)
+        ? Math.max(0, Math.floor(Number(countsIn?.falsePositive)))
+        : 0,
     unreviewed: 0,
     unreviewedHighConfidence: 0,
   }
-  const byType: AuditTypeCount[] = Array.isArray(incoming?.byType)
-    ? incoming.byType.slice(0, 100).map((item) => ({
-        type: cleanText(item.type, 80) || 'secret',
-        label: cleanText(item.label, 100) || 'Secret',
-        category: item.category ?? 'credential',
-        severity: item.severity ?? 'high',
-        total: Math.max(0, Math.floor(Number(item.total) || 0)),
-        redacted: Math.max(0, Math.floor(Number(item.redacted) || 0)),
-        kept: Math.max(0, Math.floor(Number(item.kept) || 0)),
-        falsePositive: Math.max(0, Math.floor(Number(item.falsePositive) || 0)),
-        unreviewed: 0,
-      }))
-    : []
+  const byType: AuditTypeCount[] =
+    !questionOnly && Array.isArray(incoming?.byType)
+      ? incoming.byType.slice(0, 100).map((item) => ({
+          type: cleanText(item.type, 80) || 'secret',
+          label: cleanText(item.label, 100) || 'Secret',
+          category: item.category ?? 'credential',
+          severity: item.severity ?? 'high',
+          total: Math.max(0, Math.floor(Number(item.total) || 0)),
+          redacted: Math.max(0, Math.floor(Number(item.redacted) || 0)),
+          kept: Math.max(0, Math.floor(Number(item.kept) || 0)),
+          falsePositive: Math.max(0, Math.floor(Number(item.falsePositive) || 0)),
+          unreviewed: 0,
+        }))
+      : []
   const profile =
     payload.policy?.profile === 'strict' ||
     payload.policy?.profile === 'internal' ||
@@ -175,14 +188,15 @@ function buildDemoAudit(payload: AiRequestPayload, fileName: string, sha256: str
     version: 1,
     generatedAt: now,
     fileName,
-    format: payload.format ?? 'text',
-    originalBytes: Math.max(0, Math.floor(Number(payload.originalBytes) || 0)),
-    sanitizedBytes: Math.max(0, Math.floor(Number(payload.audit?.sanitizedBytes) || 0)),
-    originalSha256:
-      typeof payload.originalSha256 === 'string' && /^[a-f0-9]{64}$/i.test(payload.originalSha256)
+    format: questionOnly ? 'text' : (payload.format ?? 'text'),
+    originalBytes: questionOnly ? 0 : Math.max(0, Math.floor(Number(payload.originalBytes) || 0)),
+    sanitizedBytes: questionOnly ? 0 : Math.max(0, Math.floor(Number(payload.audit?.sanitizedBytes) || 0)),
+    originalSha256: questionOnly
+      ? ''
+      : typeof payload.originalSha256 === 'string' && /^[a-f0-9]{64}$/i.test(payload.originalSha256)
         ? payload.originalSha256.toLowerCase()
         : demoHash(`${fileName}:original`),
-    sanitizedSha256: sha256,
+    sanitizedSha256: questionOnly ? '' : sha256,
     policy: {
       profile,
       pii: payload.policy?.pii ?? { emails: true, usernames: false, ips: false, hostnames: false },
@@ -197,9 +211,10 @@ function buildDemoAudit(payload: AiRequestPayload, fileName: string, sha256: str
     },
     counts,
     byType,
-    placeholders: incoming?.placeholders ? Math.max(0, Math.floor(Number(incoming.placeholders))) : 0,
-    duplicateValues: incoming?.duplicateValues ? Math.max(0, Math.floor(Number(incoming.duplicateValues))) : 0,
-    manualEditsRescanned: true,
+    placeholders: !questionOnly && incoming?.placeholders ? Math.max(0, Math.floor(Number(incoming.placeholders))) : 0,
+    duplicateValues:
+      !questionOnly && incoming?.duplicateValues ? Math.max(0, Math.floor(Number(incoming.duplicateValues))) : 0,
+    manualEditsRescanned: !questionOnly,
     serverVerification: {
       verifiedAt: now,
       passed: true,
@@ -217,6 +232,19 @@ function buildDemoAnswer(
   audit: AuditSummary,
 ): string {
   const question = cleanText(payload.question, 600)
+  if (fileName === QUESTION_ONLY_FILE_NAME) {
+    return [
+      `Demo response (simulated locally — no OpenCode request was made and no uploaded content left this container).`,
+      '',
+      `Model: ${modelName}`,
+      'Evidence: none (question only)',
+      `Question: ${question}`,
+      '',
+      'No evidence file was attached. In live mode, only your question text would be sent to the selected model, with no file attachment and no workspace artifact.',
+      '',
+      'Add one or more evidence files if you want an analysis grounded in sanitized logs, HAR captures, binary static reports or a multi-file bundle.',
+    ].join('\n')
+  }
   const counts = audit.counts
   const topTypes = audit.byType
     .slice()
@@ -249,9 +277,11 @@ export async function simulateDemoRequest(
   if (!question) throw new HttpError(400, 'question_required', 'A question is required.')
   const model = DEMO_MODELS.find((candidate) => candidate.id === payload.model)
   if (!model) throw new HttpError(400, 'model_not_found', 'The requested model is not available in the demo catalog.')
-  const fileName = cleanText(payload.fileName, 160) || 'demo-evidence.txt'
-  const sha256 =
-    typeof payload.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(payload.sha256)
+  const fileName = cleanText(payload.fileName, 160) || QUESTION_ONLY_FILE_NAME
+  const questionOnly = fileName === QUESTION_ONLY_FILE_NAME
+  const sha256 = questionOnly
+    ? ''
+    : typeof payload.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(payload.sha256)
       ? payload.sha256.toLowerCase()
       : demoHash(`${fileName}:${Date.now()}`)
   const audit = buildDemoAudit(payload, fileName, sha256)

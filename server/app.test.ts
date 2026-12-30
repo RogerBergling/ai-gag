@@ -491,6 +491,39 @@ describe('server-side send gate and live OpenCode flow', () => {
     expect(sessionsJson).not.toContain('multi-beta-secret-456')
   })
 
+  it('accepts a question-only turn with no artifact and writes no workspace file', async () => {
+    const harness = await makeHarness()
+    const result = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({
+        question: 'How should I rotate an API key safely?',
+        model: 'deepseek-v4.1-flash',
+        project: 'unit-test',
+        approval: { approved: true, approvedAt: '2026-12-30T12:00:00.000Z', unreviewedHighConfidence: 0 },
+      }),
+    )
+    expect(result.response.status).toBe(200)
+    expect(harness.promptCalls).toHaveLength(1)
+    const prompt = harness.promptCalls[0] as Record<string, any>
+    expect(prompt.fileUri).toBeUndefined()
+    expect(prompt.fileName).toBeUndefined()
+    expect(prompt.text).toContain('<question>How should I rotate an API key safely?</question>')
+    expect(prompt.text).toContain('No evidence file is attached')
+    expect(prompt.text).not.toContain('The attached file')
+    await expect(fs.readdir(path.join(harness.tempDir, 'workspace', 'artifacts'))).resolves.toEqual([])
+
+    const sessions = await jsonRequest(harness.base, '/api/sessions')
+    expect(sessions.response.status).toBe(200)
+    const session = sessions.body.sessions[0]
+    expect(session.fileName).toBe('question-only')
+    expect(session.artifactSha256).toBe('')
+    expect(session.audit.sanitizedSha256).toBe('')
+    expect(session.audit.counts.total).toBe(0)
+    expect(session.audit.serverVerification.passed).toBe(true)
+    expect(JSON.stringify(sessions.body)).not.toContain('How should I rotate an API key safely?')
+  })
+
   it('streams session, delta and done SSE events and never leaks hidden event fields', async () => {
     const harness = await makeHarness()
     const approved = await buildApprovedBody(buildDemoLog(), 'gateway.demo.log')
@@ -807,5 +840,23 @@ describe('demo mode isolation', () => {
     expect(streamText).toContain('"type":"session"')
     expect(streamText).toContain('"type":"done"')
     expect(streamText).toContain('Demo response')
+
+    // Demo question-only request works without any file metadata or audit.
+    const questionOnly = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({
+        question: 'What is a redaction gate?',
+        model: 'deepseek-v4.1-flash',
+        approval: { approved: true, approvedAt: new Date().toISOString(), unreviewedHighConfidence: 0 },
+      }),
+    )
+    expect(questionOnly.response.status).toBe(200)
+    expect(questionOnly.body.answer).toContain('Evidence: none (question only)')
+    const sessionList = await jsonRequest(harness.base, '/api/sessions')
+    const latest = sessionList.body.sessions.find((session: { id: string }) => session.id === questionOnly.body.appSessionId)
+    expect(latest.fileName).toBe('question-only')
+    expect(latest.artifactSha256).toBe('')
+    expect(latest.audit.counts.total).toBe(0)
   })
 })

@@ -1,5 +1,7 @@
 import type { AuditSummary, CustomRule, DocumentFormat, FindingDecision } from '../security/types.ts'
 
+export const QUESTION_ONLY_FILE_NAME = 'question-only'
+
 export interface PublicModel {
   id: string
   openCodeModel: string
@@ -115,9 +117,10 @@ export interface AiRequestPayload {
   model: string
   project?: string
   sessionId?: string | null
-  fileName: string
-  format: DocumentFormat
-  /** Exact sanitized artifact. Omitted in demo mode so no uploaded content leaves the browser. */
+  /** Omitted for question-only requests; the server uses QUESTION_ONLY_FILE_NAME. */
+  fileName?: string
+  format?: DocumentFormat
+  /** Exact sanitized artifact. Omitted for question-only requests and in demo mode. */
   content?: string
   sha256?: string
   originalSha256?: string

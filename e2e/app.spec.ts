@@ -234,6 +234,29 @@ test('multiple uploaded files are scanned separately and analyzed together as on
   await expect(page.locator('.bundle-file-chip')).toHaveCount(0)
 })
 
+test('question-only request works without a file and sends no attachment', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+  await page.getByRole('button', { name: /Clear all/ }).click()
+  await expect(page.locator('.file-card')).toHaveCount(0)
+
+  await page.locator('.question-input').fill('What is a redaction gate?')
+  await page.locator('details.outbound-preview summary').click()
+  await expect(page.locator('.outbound-preview')).toContainText('none — question only')
+  await expect(page.locator('.outbound-preview')).toContainText('What is a redaction gate?')
+
+  const approval = page.locator('.approval-check input')
+  await expect(approval).toBeEnabled()
+  await approval.check()
+  const send = page.getByRole('button', { name: /Approve and send to AI/ })
+  await expect(send).toBeEnabled()
+  await send.click()
+  await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
+  await expect(page.locator('.chat-assistant')).toContainText('Evidence: none (question only)')
+  await expect(page.locator('.audit-footnote')).toContainText('Question-only session')
+  await expect(page.getByRole('button', { name: /Download sanitized/ })).toHaveCount(0)
+})
+
 test('review popup, bulk redaction, audit summary, exact sanitized preview and download', async ({ page }) => {
   await page.goto('/')
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
@@ -324,14 +347,15 @@ test('custom regex rule, false-positive allowlist, model selection and demo chat
   await expect(page.locator('.diff-table')).toBeVisible()
   await page.locator('.question-input').fill('What happened in this synthetic gateway log?')
   await page.locator('.approval-check input').check()
+  const historyBeforeSend = await page.locator('.history-item').count()
   const send = page.getByRole('button', { name: /Approve and send to AI/ })
   await expect(send).toBeEnabled()
   await send.click()
   await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
   await expect(page.locator('.chat-user')).toContainText('What happened in this synthetic gateway log?')
 
-  // History gains a new session and can load the seeded demo session.
-  await expect(page.locator('.history-item')).toHaveCount(3)
+  // History gains a new session and can load a seeded demo session.
+  await expect(page.locator('.history-item')).toHaveCount(historyBeforeSend + 1)
   await page.locator('.history-main').last().click()
   await expect(page.locator('.chat-message')).toHaveCount(2)
 })

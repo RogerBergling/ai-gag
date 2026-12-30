@@ -44,18 +44,21 @@ export function AskPanel({
   onCopyAnswer: () => void
 }) {
   const demo = config?.demoMode === true
-  const multiFile = (fileCount ?? 1) > 1
+  const hasFiles = (fileCount ?? 0) > 0
+  const multiFile = (fileCount ?? 0) > 1
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant' && message.content.trim())
   const aiDisabled = config?.aiMode === 'disabled'
-  const valid = Boolean(effective && effective.remainingHighConfidence === 0 && effective.unresolvedReview === 0)
+  const valid = !hasFiles || Boolean(effective && effective.remainingHighConfidence === 0 && effective.unresolvedReview === 0)
 
   return (
     <Panel
       title={demo ? 'Ask the demo model' : 'Ask the model'}
       subtitle={
-        demo
-          ? 'Demo answers are simulated locally. No OpenCode request is made and no uploaded content leaves this container.'
-          : 'The model receives only the approved sanitized payload. Nothing is sent on upload, scan or page load.'
+        hasFiles
+          ? demo
+            ? 'Demo answers are simulated locally. No OpenCode request is made and no uploaded content leaves this container.'
+            : 'The model receives only the approved sanitized payload. Nothing is sent on upload, scan or page load.'
+          : 'Ask any question — an evidence file is optional. Nothing is sent until you approve; load one or more files above to include sanitized evidence.'
       }
       icon="send"
       actions={
@@ -69,20 +72,35 @@ export function AskPanel({
         <Icon name={demo ? 'sparkles' : 'alert'} size={15} />
         <span>
           {demo ? (
-            <>
-              <strong>Demo mode:</strong> the response is a canned simulation generated server-side from metadata. Only your question, model id,
-              filename and audit summary are sent to the demo endpoint — <strong>no file content</strong> is transmitted.
-            </>
+            hasFiles ? (
+              <>
+                <strong>Demo mode:</strong> the response is a canned simulation generated server-side from metadata. Only your question, model id,
+                filename and audit summary are sent to the demo endpoint — <strong>no file content</strong> is transmitted.
+              </>
+            ) : (
+              <>
+                <strong>Demo mode:</strong> no file is attached; the simulated response uses only your question and model metadata —{' '}
+                <strong>no file content</strong> is transmitted.
+              </>
+            )
           ) : aiDisabled ? (
             <>
               <strong>AI sending is disabled.</strong> {config?.reason ?? 'Configure AI_ENABLED, OPENCODE_PASSWORD and OPENCODE_API_KEY on the server.'}
             </>
-          ) : (
+          ) : hasFiles ? (
             <>
               <strong>Egress warning:</strong> the selected model{' '}
               {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive the approved sanitized{' '}
               {multiFile ? `evidence bundle (${fileCount} files)` : 'payload'} as one file attachment plus your question. Raw originals, secret values and
               the placeholder mapping table never reach the model.
+              {selectedModelInfo?.go.training ? ' This model is flagged as training on request data.' : ''}
+              {selectedModelInfo?.go.zdr === false ? ' This model is flagged as not ZDR in the live catalog.' : ''}
+            </>
+          ) : (
+            <>
+              <strong>Egress warning:</strong> no file attachment will be sent. The selected model{' '}
+              {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive your question as written — do not include secrets
+              in the question. Raw evidence originals and placeholder mappings never reach the model.
               {selectedModelInfo?.go.training ? ' This model is flagged as training on request data.' : ''}
               {selectedModelInfo?.go.zdr === false ? ' This model is flagged as not ZDR in the live catalog.' : ''}
             </>
@@ -97,7 +115,7 @@ export function AskPanel({
           rows={4}
           value={question}
           onChange={(event) => onQuestionChange(event.target.value)}
-          placeholder="What should I look at first? Ask about errors, security findings, placeholders, repeated values or what to check next…"
+          placeholder="Ask a question — files are optional. Add evidence files above to include sanitized logs, HAR, binaries or a multi-file bundle…"
           maxLength={4000}
           disabled={asking || aiDisabled}
         />
@@ -109,10 +127,32 @@ export function AskPanel({
       <details className="collapsible outbound-preview">
         <summary>
           <span>Outbound payload preview</span>
-          <span className="muted small">exact sanitized content + metadata sent to the model</span>
+          <span className="muted small">
+            {hasFiles ? 'exact sanitized content + metadata sent to the model' : 'exact question + metadata sent to the model (no file attachment)'}
+          </span>
         </summary>
         <div className="collapsible-body">
-          {effective && valid ? (
+          {!hasFiles ? (
+            <div className="outbound-grid">
+              <div className="outbound-meta">
+                <div>
+                  <span className="field-label">Model</span>
+                  <div className="mono">{selectedModelInfo?.openCodeModel ?? '—'}</div>
+                </div>
+                <div>
+                  <span className="field-label">Attachment</span>
+                  <div className="mono">none — question only</div>
+                </div>
+                <div>
+                  <span className="field-label">Question</span>
+                  <div className="outbound-question">{question.trim() || '—'}</div>
+                </div>
+              </div>
+              <pre className="outbound-artifact mono" aria-label="Question-only outbound preview">
+                {question.trim() || '—'}
+              </pre>
+            </div>
+          ) : effective && valid ? (
             <div className="outbound-grid">
               <div className="outbound-meta">
                 <div>
@@ -153,8 +193,8 @@ export function AskPanel({
             </div>
           ) : (
             <p className="muted small">
-              The outbound preview unlocks after all high-confidence findings are reviewed and any manual edit is re-scanned. The model receives the
-              excerpt shown in the Preview panel as a file attachment, never the raw original.
+              The outbound preview unlocks after every loaded file has its high-confidence findings reviewed and any manual edit is re-scanned. The model
+              receives the sanitized content as a file attachment, never the raw originals.
             </p>
           )}
         </div>
@@ -170,10 +210,14 @@ export function AskPanel({
           />
           <span>
             I approve{' '}
-            {demo
-              ? `sending this sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the demo simulator`
-              : `sending this exact sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the selected model`}
-            .{effective ? (
+            {!hasFiles
+              ? demo
+                ? 'sending this question to the demo simulator'
+                : 'sending this question to the selected model'
+              : demo
+                ? `sending this sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the demo simulator`
+                : `sending this exact sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the selected model`}
+            .{hasFiles && effective ? (
               <span className="mono approval-hash" title={effective.sha256}>
                 {' '}sha256:{effective.sha256.slice(0, 16)}…
               </span>
@@ -185,7 +229,7 @@ export function AskPanel({
           className="btn btn-primary btn-lg send-btn"
           disabled={!canSend || asking}
           onClick={onSend}
-          title={blockers[0] ?? 'Approve and send the sanitized payload'}
+          title={blockers[0] ?? (hasFiles ? 'Approve and send the sanitized payload' : 'Approve and send the question')}
         >
           {asking ? <Spinner label={demo ? 'Simulating…' : 'Waiting for model…'} /> : <><Icon name="send" size={16} /> Approve and send to AI</>}
         </button>
@@ -229,7 +273,8 @@ export function AskPanel({
           <div className="answer-empty">
             <Icon name="sparkles" size={22} />
             <p className="muted">
-              No messages yet. Review the findings, approve the exact sanitized payload and press <strong>Approve and send to AI</strong>.
+              No messages yet. Ask a question directly (files are optional), or load evidence and review the sanitized output, then approve and press{' '}
+              <strong>Approve and send to AI</strong>.
             </p>
           </div>
         ) : (

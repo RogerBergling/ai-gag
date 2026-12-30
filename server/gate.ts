@@ -1,6 +1,6 @@
 import { analyzeDocument, ScanFailure } from '../src/lib/security/engine.ts'
 import { safeEvidenceFileName } from '../src/lib/security/filenames.ts'
-import { isAllowlistableFinding, isBlockingFinding, validateCustomPattern } from '../src/lib/security/policy.ts'
+import { defaultPolicy, isAllowlistableFinding, isBlockingFinding, validateCustomPattern } from '../src/lib/security/policy.ts'
 import { sha256Hex } from '../src/lib/security/sha256.ts'
 import type {
   AuditSummary,
@@ -12,7 +12,7 @@ import type {
 } from '../src/lib/security/types.ts'
 import { parseCustomRules } from '../src/lib/security/patterns.ts'
 import { stripControlChars } from '../src/lib/security/text.ts'
-import type { PublicModel } from '../src/lib/ai/types.ts'
+import { QUESTION_ONLY_FILE_NAME, type PublicModel } from '../src/lib/ai/types.ts'
 import type { AppConfig } from './config.ts'
 import { HttpError } from './errors.ts'
 
@@ -22,6 +22,7 @@ export interface VerifiedPayload {
   question: string
   model: string
   project: string
+  hasArtifact: boolean
   fileName: string
   format: DocumentFormat
   content: string
@@ -283,9 +284,77 @@ export async function verifyApprovedPayload(
     throw new HttpError(400, 'model_not_found', 'The requested model is not available in the Go catalog.')
   }
 
-  if (typeof body.content !== 'string') {
-    throw new HttpError(400, 'artifact_required', 'The approved sanitized artifact is required.')
+  const projectRaw = cleanString(body.project, 80)
+  const project = projectRaw || 'default'
+  const requestedSessionId =
+    typeof body.sessionId === 'string' && /^[A-Za-z0-9_-]{4,80}$/.test(body.sessionId) ? body.sessionId : null
+
+  if (body.content !== undefined && typeof body.content !== 'string') {
+    throw new HttpError(400, 'artifact_required', 'The sanitized artifact must be a string when provided.')
   }
+
+  // Files are optional: a request without `content` is a question-only turn.
+  if (typeof body.content !== 'string') {
+    const policy = defaultPolicy()
+    const now = new Date().toISOString()
+    const serverVerification: NonNullable<AuditSummary['serverVerification']> = {
+      verifiedAt: now,
+      passed: true,
+      remainingFindings: 0,
+      allowlistedFindings: 0,
+      remainingByType: {},
+    }
+    const audit: AuditSummary = {
+      version: 1,
+      generatedAt: now,
+      fileName: QUESTION_ONLY_FILE_NAME,
+      format: 'text',
+      originalBytes: 0,
+      sanitizedBytes: 0,
+      originalSha256: '',
+      sanitizedSha256: '',
+      policy: {
+        profile: policy.profile,
+        pii: policy.pii,
+        entropy: policy.entropy,
+        customRules: [],
+        allowlistCount: 0,
+      },
+      counts: {
+        total: 0,
+        redacted: 0,
+        kept: 0,
+        falsePositive: 0,
+        unreviewed: 0,
+        unreviewedHighConfidence: 0,
+      },
+      byType: [],
+      placeholders: 0,
+      duplicateValues: 0,
+      manualEditsRescanned: false,
+      serverVerification,
+    }
+    return {
+      approvalId: crypto.randomUUID(),
+      requestedSessionId,
+      question,
+      model: modelId,
+      project,
+      hasArtifact: false,
+      fileName: QUESTION_ONLY_FILE_NAME,
+      format: 'text',
+      content: '',
+      sha256: '',
+      originalSha256: '',
+      originalBytes: 0,
+      sanitizedBytes: 0,
+      policy,
+      audit,
+      serverVerification,
+      allowlistHashes: [],
+    }
+  }
+
   const content = body.content
   const sanitizedBytes = Buffer.byteLength(content, 'utf8')
   if (sanitizedBytes === 0) throw new HttpError(400, 'artifact_empty', 'The approved sanitized artifact is empty.')
@@ -404,18 +473,13 @@ export async function verifyApprovedPayload(
     allowlistCount: nonNegativeInt(rawAuditPolicy.allowlistCount, 0),
   })
 
-  const projectRaw = cleanString(body.project, 80)
-  const project = projectRaw || 'default'
-
-  const requestedSessionId =
-    typeof body.sessionId === 'string' && /^[A-Za-z0-9_-]{4,80}$/.test(body.sessionId) ? body.sessionId : null
-
   return {
     approvalId: crypto.randomUUID(),
     requestedSessionId,
     question,
     model: modelId,
     project,
+    hasArtifact: true,
     fileName,
     format,
     content,

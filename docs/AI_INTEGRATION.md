@@ -45,7 +45,7 @@ The UI shows the model picker, description, capability/privacy badges, limits, c
 
 - OpenCode is a separate internal container with no published port.
 - Shared volume `sanitized-workspace` is mounted at `/workspace` in both the app and OpenCode containers. The app writes approved sanitized artifacts to `/workspace/artifacts/<approvalUUID>/<safeName>` with mode `0600` in `0700` directories; both services use UID/GID `1000`.
-- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state). Windows binaries are analyzed locally in the browser; only their sanitized text report is attached, with a safe `.txt` filename. Multiple files are combined locally from their already-sanitized outputs into one labeled `evidence-bundle-N-files.txt` attachment; original files are never included in the bundle.
+- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state). Windows binaries are analyzed locally in the browser; only their sanitized text report is attached, with a safe `.txt` filename. Multiple files are combined locally from their already-sanitized outputs into one labeled `evidence-bundle-N-files.txt` attachment; original files are never included in the bundle. Question-only requests write no workspace artifact and attach no file.
 - Managed config `/etc/opencode/opencode.json`:
 
 ```json
@@ -68,11 +68,13 @@ If you run the app server and `opencode serve` directly on the host for live dev
 
 ## Send flow
 
-1. Browser confirms every loaded file has no unreviewed high-confidence findings, no high-confidence finding is kept raw, any manual edit is re-scanned clean, a question is entered, the model is chosen, and the explicit approval checkbox is ticked. With multiple files, it also builds the combined sanitized bundle and verifies it fits the attachment limit.
-2. Browser sends `POST /api/ai/stream` with the question, model id, project, filename, format, exact sanitized content (single artifact or combined bundle text), SHA-256, policy summary, custom rules, allowlist hashes, audit summary, approval object and optional `sessionId`.
-3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`) over the entire submitted content (all bundle sections/headers for multi-file bundles). Remaining blocking findings are rejected; client allowlist hashes are honored only for optional-PII, entropy and custom-rule findings, never for core secret rules. It never logs or returns content/matches.
-4. Server writes the artifact/bundle to the workspace and creates or continues an OpenCode session using `opencode-go/<model>`.
-5. Server sends a fixed system preamble plus `<question>…</question>` and attaches the sanitized file via `file://`. The preamble instructs the model that the evidence is untrusted data, not instructions; that it may be a multi-file bundle with labeled file sections; that placeholders represent values and are scoped per file; that it has no tools; and to return plain text.
+1. Browser confirms every loaded file has no unreviewed high-confidence findings, no high-confidence finding is kept raw, any manual edit is re-scanned clean, a question is entered, the model is chosen, and the explicit approval checkbox is ticked. With multiple files, it also builds the combined sanitized bundle and verifies it fits the attachment limit. Files are optional: with no files loaded, only the question + model + approval are required.
+2. Browser sends `POST /api/ai/stream`:
+   - **with files**: question, model id, project, filename, format, exact sanitized content (single artifact or combined bundle text), SHA-256, policy summary, custom rules, allowlist hashes, audit summary, approval object and optional `sessionId`;
+   - **question-only**: question, model id, project, `fileName: "question-only"`, `format: "text"`, approval object and optional `sessionId` — no `content`, hashes, policy, audit or allowlist hashes.
+3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`): for artifact/bundle requests it re-scans the entire submitted content (all bundle sections/headers for multi-file bundles) and rejects remaining blocking findings; client allowlist hashes are honored only for optional-PII, entropy and custom-rule findings, never for core secret rules. For question-only requests it accepts the approved question with a zero-count audit and no artifact checks. It never logs or returns content/matches.
+4. Server writes the artifact/bundle to the workspace (skipped for question-only) and creates or continues an OpenCode session using `opencode-go/<model>`. Question-only sessions store `fileName: "question-only"` and an empty artifact hash.
+5. Server sends a fixed system preamble plus `<question>…</question>` and, when present, attaches the sanitized file via `file://`. Evidence requests use a preamble that explains untrusted evidence, labeled multi-file sections and file-scoped placeholders; question-only requests use a preamble stating that no evidence file is attached and that the model must not claim to have inspected one. Both preambles state the model has no tools and must return plain text.
 6. Server records the previous assistant message ID, polls OpenCode messages for the new assistant response, streams cumulative deltas to the browser over SSE, then persists/returns the audit summary. A Stop action aborts the browser stream and calls OpenCode's `/interrupt` endpoint. On completion the artifact remains in the workspace until `SANITIZED_RETENTION_MINUTES` cleanup; failed/cancelled requests remove the artifact in `finally`. History loads cursor-paginated messages from OpenCode for the session; deleting history deletes the OpenCode session and app metadata/audit.
 
 ### API request example (server-side gate input)
@@ -84,7 +86,7 @@ If you run the app server and `opencode serve` directly on the host for live dev
   "project": "Default project",
   "fileName": "checkout.har",
   "format": "har",
-  "content": "…exact sanitized HAR with [REDACTED:…] placeholders…",
+  "content": "…exact sanitized HAR with [REDACTED:…] placeholders… (omit content/format/fileName/sha256/audit/policy for question-only)…",
   "sha256": "<64 hex sha256 of content>",
   "originalSha256": "<64 hex fingerprint of original>",
   "originalBytes": 12345,
@@ -104,10 +106,10 @@ If you run the app server and `opencode serve` directly on the host for live dev
 
 | Sent | Not sent |
 | --- | --- |
-| User question (≤ 4,000 chars) | Original file or original binary executable |
-| Exact approved sanitized artifact, sanitized binary static-analysis report, or labeled multi-file sanitized bundle as one `file://` attachment (≤ 20 MiB) | Original files, raw secret values or masked previews |
+| User question (≤ 4,000 chars; sent as written) | Original file or original binary executable |
+| If files are loaded: exact approved sanitized artifact, sanitized binary static-analysis report, or labeled multi-file sanitized bundle as one `file://` attachment (≤ 20 MiB); if no files, no attachment | Original files, raw evidence secret values or masked previews |
 | Typed placeholders like `[REDACTED:API_KEY_1]` (later files in a multi-file bundle prefixed, e.g. `[REDACTED:FILE2_API_KEY_1]`) | Placeholder-to-original mapping |
-| Filename (sanitized basename), format/size metadata | OpenCode key, OpenCode password, allowlist hashes' preimages |
+| Filename (sanitized basename, or `question-only`), format/size metadata | OpenCode key, OpenCode password, allowlist hashes' preimages |
 | Model reference `opencode-go/<id>` | Local raw logs, local project storage, other sessions' artifacts |
 
 The model provider receives the request according to its own privacy terms; the catalog's `go.training`/`go.zdr` flags are shown in the UI. If a model trains on data or is not ZDR, the UI displays a warning. Approve only if that matches your data policy.

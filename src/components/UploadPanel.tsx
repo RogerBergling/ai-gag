@@ -378,8 +378,8 @@ export function UploadPanel({
         </div>
       ) : (
         <p className="fine-print">
-          No file loaded yet. Load one or several files to analyze them together. Originals are never sent to the backend; only the approved sanitized
-          bundle can cross the gate.
+          No file loaded yet. Files are optional — you can ask a question below without one, or load one or several files to analyze them together.
+          Originals are never sent to the backend; only the approved sanitized payload or bundle can cross the gate.
         </p>
       )}
 

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  AiRequestPayload,
-  ChatMessage,
-  ModelsResponse,
-  PublicConfig,
-  PublicModel,
-  SessionSummary,
-  UsageResponse,
+import {
+  QUESTION_ONLY_FILE_NAME,
+  type AiRequestPayload,
+  type ChatMessage,
+  type ModelsResponse,
+  type PublicConfig,
+  type PublicModel,
+  type SessionSummary,
+  type UsageResponse,
 } from './lib/ai/types.ts'
 import { deleteSession, getConfig, getModels, getSessionDetail, getSessions, getUsage, streamAi } from './lib/ai/client.ts'
 import { DEMO_FILES } from './lib/demo/demoData.ts'
@@ -833,41 +834,44 @@ export default function App() {
       entry.state.manual.draft !== (entry.state.scanState?.redaction?.sanitized ?? ''),
   )
 
+  const hasFiles = files.length > 0
+  const questionOnly = !hasFiles
   const blockers: string[] = []
   if (!config) blockers.push('Loading app configuration…')
   else if (config.aiMode === 'disabled') blockers.push(config.reason ?? 'AI sending is disabled on this deployment.')
   if (!selectedModelInfo) blockers.push('Choose a model from the catalog.')
-  if (files.length === 0) blockers.push('Load at least one evidence file and wait for the local scan.')
-  if (anyScanning) blockers.push('Wait for all local scans to finish.')
-  if (failedFiles.length > 0) {
-    blockers.push(`Resolve local scan errors in ${failedFiles.map((entry) => entry.file.fileName).join(', ')}.`)
-  }
-  if (totalUnreviewedHigh > 0) {
-    blockers.push(
-      `Review ${totalUnreviewedHigh} unreviewed blocking finding${totalUnreviewedHigh === 1 ? '' : 's'}${multiFile ? ' across all loaded files' : ''}.`,
-    )
-  } else if (totalHighPending > 0) {
-    blockers.push('Blocking high-confidence findings must be redacted; false-positive allowlists cannot bypass core secret rules.')
-  }
-  if (evidenceEntries.some((entry) => entry.state.redactionLoading && !entry.effective)) {
-    blockers.push('Building the sanitized preview and audit…')
-  }
-  if (anyManualDirty) blockers.push('Validate and re-scan manual edits before sending.')
-  if (anyManualValidating) blockers.push('Wait for the manual edit re-scans to finish.')
-  if (anyPostEditBlocked) blockers.push('Resolve the post-edit findings before sending.')
-  if (anyStaleManual) blockers.push('Re-scan the edited output before sending.')
-  const maxAttachmentBytes = (config?.maxAttachmentMb ?? 20) * 1024 * 1024
-  if (multiFile) {
-    if (bundleBuilding && !bundle) blockers.push('Building combined sanitized evidence bundle…')
-    if (bundleError) blockers.push(`Could not build the combined evidence bundle: ${bundleError}`)
-    if (bundle && bundle.audit.sanitizedBytes > maxAttachmentBytes) {
-      blockers.push(
-        `Combined sanitized bundle is ${formatBytes(bundle.audit.sanitizedBytes)}, above the ${config?.maxAttachmentMb ?? 20} MiB OpenCode attachment limit. Remove a file or trim evidence before sending.`,
-      )
+  if (hasFiles) {
+    if (anyScanning) blockers.push('Wait for all local scans to finish.')
+    if (failedFiles.length > 0) {
+      blockers.push(`Resolve local scan errors in ${failedFiles.map((entry) => entry.file.fileName).join(', ')}.`)
     }
-  }
-  if (!outbound && !(multiFile && (bundleBuilding || bundleError)) && files.length > 0 && !anyScanning && failedFiles.length === 0) {
-    blockers.push(multiFile ? 'The combined sanitized evidence bundle is not ready yet.' : 'The sanitized payload is not ready yet.')
+    if (totalUnreviewedHigh > 0) {
+      blockers.push(
+        `Review ${totalUnreviewedHigh} unreviewed blocking finding${totalUnreviewedHigh === 1 ? '' : 's'}${multiFile ? ' across all loaded files' : ''}.`,
+      )
+    } else if (totalHighPending > 0) {
+      blockers.push('Blocking high-confidence findings must be redacted; false-positive allowlists cannot bypass core secret rules.')
+    }
+    if (evidenceEntries.some((entry) => entry.state.redactionLoading && !entry.effective)) {
+      blockers.push('Building the sanitized preview and audit…')
+    }
+    if (anyManualDirty) blockers.push('Validate and re-scan manual edits before sending.')
+    if (anyManualValidating) blockers.push('Wait for the manual edit re-scans to finish.')
+    if (anyPostEditBlocked) blockers.push('Resolve the post-edit findings before sending.')
+    if (anyStaleManual) blockers.push('Re-scan the edited output before sending.')
+    const maxAttachmentBytes = (config?.maxAttachmentMb ?? 20) * 1024 * 1024
+    if (multiFile) {
+      if (bundleBuilding && !bundle) blockers.push('Building combined sanitized evidence bundle…')
+      if (bundleError) blockers.push(`Could not build the combined evidence bundle: ${bundleError}`)
+      if (bundle && bundle.audit.sanitizedBytes > maxAttachmentBytes) {
+        blockers.push(
+          `Combined sanitized bundle is ${formatBytes(bundle.audit.sanitizedBytes)}, above the ${config?.maxAttachmentMb ?? 20} MiB OpenCode attachment limit. Remove a file or trim evidence before sending.`,
+        )
+      }
+    }
+    if (!outbound && !(multiFile && (bundleBuilding || bundleError)) && !anyScanning && failedFiles.length === 0) {
+      blockers.push(multiFile ? 'The combined sanitized evidence bundle is not ready yet.' : 'The sanitized payload is not ready yet.')
+    }
   }
   if (!question.trim()) blockers.push('Enter a question for the model.')
   if (!approval) blockers.push('Tick the explicit approval checkbox.')
@@ -877,23 +881,30 @@ export default function App() {
   const handleSend = useCallback(async () => {
     const output = multiFile ? bundle : effective
     const singleFile = multiFile ? null : activeFile
-    if (!canSend || !output || !config) return
-    if (!multiFile && (!singleFile || !scanState)) return
+    if (!canSend || !config) return
+    if (!questionOnly && !output) return
+    if (!questionOnly && !multiFile && (!singleFile || !scanState)) return
     const policy = buildScanPolicy(policyUi, activeProject)
-    const allowlistHashes = [
-      ...new Set([
-        ...evidenceEntries.flatMap((entry) => entry.effective?.allowlistHashes ?? []),
-        ...activeProject.allowlist.map((entry) => entry.valueHash),
-      ]),
-    ]
+    const allowlistHashes = questionOnly
+      ? []
+      : [
+          ...new Set([
+            ...evidenceEntries.flatMap((entry) => entry.effective?.allowlistHashes ?? []),
+            ...activeProject.allowlist.map((entry) => entry.valueHash),
+          ]),
+        ]
     const userQuestion = question.trim()
     const basePayload: AiRequestPayload = {
       question: userQuestion,
       model: selectedModel,
       project: activeProject.name,
       sessionId: activeSessionId,
-      fileName: multiFile ? output.audit.fileName : (singleFile?.fileName ?? output.audit.fileName),
-      format: multiFile ? 'text' : (scanState?.result.format ?? 'text'),
+      fileName: questionOnly
+        ? QUESTION_ONLY_FILE_NAME
+        : multiFile
+          ? (output?.audit.fileName ?? 'evidence-bundle.txt')
+          : (singleFile?.fileName ?? output?.audit.fileName ?? 'evidence.txt'),
+      format: questionOnly ? 'text' : multiFile ? 'text' : (scanState?.result.format ?? 'text'),
       approval: {
         approved: approval,
         approvedAt: new Date().toISOString(),
@@ -902,33 +913,41 @@ export default function App() {
     }
     let payload: AiRequestPayload
     if (config.demoMode) {
-      // Demo requests never carry file content, hashes, custom regex patterns or
-      // allowlist hashes — only the user-authored question and summary metadata.
-      const demoAudit: AuditSummary = {
-        ...output.audit,
-        originalBytes: 0,
-        sanitizedBytes: 0,
-        originalSha256: '',
-        sanitizedSha256: '',
-        policy: {
-          ...output.audit.policy,
-          customRules: [],
-          allowlistCount: activeProject.allowlist.length,
-        },
+      if (questionOnly) {
+        payload = { ...basePayload }
+      } else if (output) {
+        // Demo requests never carry file content, hashes, custom regex patterns or
+        // allowlist hashes — only the user-authored question and summary metadata.
+        const demoAudit: AuditSummary = {
+          ...output.audit,
+          originalBytes: 0,
+          sanitizedBytes: 0,
+          originalSha256: '',
+          sanitizedSha256: '',
+          policy: {
+            ...output.audit.policy,
+            customRules: [],
+            allowlistCount: activeProject.allowlist.length,
+          },
+        }
+        delete demoAudit.bundle
+        payload = {
+          ...basePayload,
+          policy: {
+            profile: policy.profile,
+            pii: policy.pii,
+            entropy: policy.entropy,
+            customRules: [],
+            allowlistCount: activeProject.allowlist.length,
+          },
+          audit: demoAudit,
+        }
+      } else {
+        return
       }
-      delete demoAudit.bundle
-      payload = {
-        ...basePayload,
-        policy: {
-          profile: policy.profile,
-          pii: policy.pii,
-          entropy: policy.entropy,
-          customRules: [],
-          allowlistCount: activeProject.allowlist.length,
-        },
-        audit: demoAudit,
-      }
-    } else {
+    } else if (questionOnly) {
+      payload = { ...basePayload }
+    } else if (output) {
       payload = {
         ...basePayload,
         content: output.sanitized,
@@ -945,6 +964,8 @@ export default function App() {
         allowlistHashes,
         audit: output.audit,
       }
+    } else {
+      return
     }
     setAsking(true)
     setAskingSince(Date.now())
@@ -1009,6 +1030,7 @@ export default function App() {
     multiFile,
     policyUi,
     question,
+    questionOnly,
     refreshSessions,
     scanState,
     selectedModel,
@@ -1353,8 +1375,14 @@ export default function App() {
           {chatLoading ? <div className="muted small loading-history">Loading session history…</div> : null}
           {lastAudit && activeSessionId ? (
             <p className="fine-print audit-footnote">
-              Active session audit: {formatNumber(lastAudit.counts.redacted)} redacted, {formatNumber(lastAudit.counts.kept)} kept,{' '}
-              {formatNumber(lastAudit.counts.falsePositive)} false positive · sha256:{lastAudit.sanitizedSha256.slice(0, 16)}…
+              {lastAudit.sanitizedSha256 ? (
+                <>
+                  Active session audit: {formatNumber(lastAudit.counts.redacted)} redacted, {formatNumber(lastAudit.counts.kept)} kept,{' '}
+                  {formatNumber(lastAudit.counts.falsePositive)} false positive · sha256:{lastAudit.sanitizedSha256.slice(0, 16)}…
+                </>
+              ) : (
+                'Question-only session · no evidence file attached.'
+              )}
             </p>
           ) : null}
         </main>
