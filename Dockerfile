@@ -25,8 +25,11 @@ LABEL org.opencontainers.image.title="ai-gag" \
 ENV NODE_ENV=production \
     TZ=UTC
 
-# Patch base OS packages, then prepare writable non-root runtime directories.
+# Patch base OS packages, remove build-time package managers (the app runs only
+# the bundled server on the Node runtime), then prepare writable non-root dirs.
 RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
     && mkdir -p /app /data/db /workspace/artifacts \
     && chown -R 1000:1000 /app /data /workspace \
     && touch /data/.keep /data/db/.keep /workspace/.keep /workspace/artifacts/.keep \
@@ -34,7 +37,6 @@ RUN apk upgrade --no-cache \
 
 COPY --from=build --chown=1000:1000 /app/dist /app/dist
 COPY --from=build --chown=1000:1000 /app/server/dist /app/server/dist
-COPY --from=build --chown=1000:1000 /app/package.json /app/package.json
 
 USER 1000:1000
 WORKDIR /app
