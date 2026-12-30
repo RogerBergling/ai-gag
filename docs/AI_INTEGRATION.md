@@ -45,7 +45,7 @@ The UI shows the model picker, description, capability/privacy badges, limits, c
 
 - OpenCode is a separate internal container with no published port.
 - Shared volume `sanitized-workspace` is mounted at `/workspace` in both the app and OpenCode containers. The app writes approved sanitized artifacts to `/workspace/artifacts/<approvalUUID>/<safeName>` with mode `0600` in `0700` directories; both services use UID/GID `1000`.
-- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state).
+- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state). Windows binaries are analyzed locally in the browser; only their sanitized text report is attached, with a safe `.txt` filename.
 - Managed config `/etc/opencode/opencode.json`:
 
 ```json
@@ -104,8 +104,8 @@ If you run the app server and `opencode serve` directly on the host for live dev
 
 | Sent | Not sent |
 | --- | --- |
-| User question (≤ 4,000 chars) | Original file |
-| Exact approved sanitized artifact as a `file://` attachment (≤ 20 MiB) | Raw secret values or masked previews |
+| User question (≤ 4,000 chars) | Original file or original binary executable |
+| Exact approved sanitized artifact (or sanitized binary static-analysis report) as a `file://` attachment (≤ 20 MiB) | Raw secret values or masked previews |
 | Typed placeholders like `[REDACTED:API_KEY_1]` | Placeholder-to-original mapping |
 | Filename (sanitized basename), format/size metadata | OpenCode key, OpenCode password, allowlist hashes' preimages |
 | Model reference `opencode-go/<id>` | Local raw logs, local project storage, other sessions' artifacts |

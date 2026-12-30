@@ -998,6 +998,19 @@ export async function redactDocument(
     generatedAt: new Date().toISOString(),
     fileName: analysis.result.meta.fileName,
     format: analysis.format,
+    ...(analysis.result.meta.binary
+      ? {
+          sourceKind: 'binary' as const,
+          binary: {
+            kind: analysis.result.meta.binary.kind,
+            label: analysis.result.meta.binary.label,
+            sha256: analysis.result.meta.binary.sha256,
+            architecture: analysis.result.meta.binary.architecture,
+            indicators: analysis.result.meta.binary.indicators,
+            stringCount: analysis.result.meta.binary.stringCount,
+          },
+        }
+      : {}),
     originalBytes: analysis.result.meta.sizeBytes,
     sanitizedBytes,
     originalSha256: analysis.result.meta.originalSha256,

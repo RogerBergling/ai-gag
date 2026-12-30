@@ -89,7 +89,13 @@ export function useScanWorker() {
 
   const scan = useCallback(
     (
-      input: { text: string; fileName: string; policy: ScanPolicy; formatHint?: DocumentFormat },
+      input: {
+        text?: string
+        binary?: ArrayBuffer
+        fileName: string
+        policy: ScanPolicy
+        formatHint?: DocumentFormat
+      },
       options?: RequestBase,
     ): Promise<ScanResult> => request<ScanResult>({ type: 'scan', ...input }, options ?? {}),
     [request],

@@ -64,6 +64,68 @@ test('uploading a log fixture via the file picker scans locally and lists struct
   }
 })
 
+test('uploading a DOS COM binary builds a local static report whose secrets can be redacted and downloaded', async ({ page }) => {
+  const payload = [
+    'DOS COM demo payload',
+    'password=com-upload-secret-789',
+    'https://upload-user:upload-pass@downloads.example.test/path?token=COM_QUERY_TOKEN_12345',
+    'powershell -enc AAAA',
+  ].join(' ')
+  const bytes = Buffer.alloc(payload.length + 32)
+  bytes.write(payload, 0, 'latin1')
+  const external: string[] = []
+  page.on('request', (request) => {
+    const url = request.url()
+    if (!url.startsWith('http://127.0.0.1:4173') && !url.startsWith('http://localhost:4173')) external.push(url)
+  })
+
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'e2e-binary-fixture.com',
+    mimeType: 'application/octet-stream',
+    buffer: bytes,
+  })
+
+  await expect(page.locator('.file-name')).toContainText('e2e-binary-fixture.com')
+  const fileCard = page.locator('.file-card')
+  await expect(fileCard).toContainText('COM · 16-bit DOS COM')
+  await expect(fileCard).toContainText('strings')
+  await expect(fileCard).toContainText('indicators')
+  await expect(fileCard).toContainText('Original binary stays in the browser')
+  await expect(page.locator('.findings-table')).toContainText('Password field')
+  await expect(page.locator('.locked-preview')).toBeVisible()
+  const rawPageText = await page.locator('body').innerText()
+  expect(rawPageText).not.toContain('com-upload-secret-789')
+  expect(rawPageText).not.toContain('COM_QUERY_TOKEN_12345')
+
+  await page.getByRole('button', { name: /Redact all high-confidence/ }).click()
+  await expect(page.locator('.diff-table')).toBeVisible()
+  await expect(page.locator('.locked-preview')).toHaveCount(0)
+  await expect(page.locator('.diff-table')).toContainText('ai-gag binary static analysis report')
+  await expect(page.locator('.diff-table')).toContainText('[DOS COM image]')
+  await expect(page.locator('.diff-table')).toContainText('[REDACTED:')
+  const previewText = (await page.locator('.diff-right').allInnerTexts()).join('\n')
+  expect(previewText).toContain('ai-gag binary static analysis report')
+  expect(previewText).toContain('[DOS COM image]')
+  expect(previewText).toContain('[REDACTED:')
+  expect(previewText).not.toContain('com-upload-secret-789')
+  expect(previewText).not.toContain('COM_QUERY_TOKEN_12345')
+
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: /Download sanitized/ }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('e2e-binary-fixture.binary-analysis.txt')
+  const downloaded = await fs.readFile((await download.path()) as string, 'utf8')
+  expect(downloaded).toContain('ai-gag binary static analysis report')
+  expect(downloaded).toContain('Static analysis only')
+  expect(downloaded).toContain('[REDACTED:')
+  expect(downloaded).not.toContain('com-upload-secret-789')
+  expect(downloaded).not.toContain('upload-pass@')
+  expect(downloaded).not.toContain('COM_QUERY_TOKEN_12345')
+  expect(external).toEqual([])
+})
+
 test('review popup, bulk redaction, audit summary, exact sanitized preview and download', async ({ page }) => {
   await page.goto('/')
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()

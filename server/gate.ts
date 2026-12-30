@@ -150,12 +150,36 @@ function sanitizeAudit(
   const originalSha256 = /^[a-f0-9]{64}$/.test(originalSha256Raw) ? originalSha256Raw : verified.originalSha256
   const generatedAtRaw = cleanString(record.generatedAt, 40)
   const generatedAt = Number.isFinite(Date.parse(generatedAtRaw)) ? generatedAtRaw : new Date().toISOString()
+  const binaryRaw = asRecord(record.binary)
+  const binaryKind = binaryRaw?.kind
+  const binarySummary: AuditSummary['binary'] | null =
+    record.sourceKind === 'binary' &&
+    binaryRaw &&
+    (binaryKind === 'pe' || binaryKind === 'mz' || binaryKind === 'com' || binaryKind === 'binary')
+      ? {
+          kind: binaryKind,
+          label: cleanString(binaryRaw.label, 100) || 'Binary report',
+          sha256: /^[a-f0-9]{64}$/i.test(String(binaryRaw.sha256 ?? ''))
+            ? String(binaryRaw.sha256).toLowerCase()
+            : verified.originalSha256,
+          architecture:
+            typeof binaryRaw.architecture === 'string' ? cleanString(binaryRaw.architecture, 80) : null,
+          indicators: Array.isArray(binaryRaw.indicators)
+            ? binaryRaw.indicators
+                .filter((item): item is string => typeof item === 'string')
+                .slice(0, 30)
+                .map((item) => cleanString(item, 160))
+            : [],
+          stringCount: nonNegativeInt(binaryRaw.stringCount),
+        }
+      : null
 
   return {
     version: 1,
     generatedAt,
     fileName: verified.fileName,
     format: verified.format,
+    ...(binarySummary ? { sourceKind: 'binary' as const, binary: binarySummary } : {}),
     originalBytes: nonNegativeInt(record.originalBytes, verified.originalBytes),
     sanitizedBytes: verified.sanitizedBytes,
     originalSha256,

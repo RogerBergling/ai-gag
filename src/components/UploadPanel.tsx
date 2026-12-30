@@ -3,6 +3,7 @@ import type { PublicConfig } from '../lib/ai/types.ts'
 import type { LoadedFile, UploadSource } from '../lib/appTypes.ts'
 import { DEMO_FILES } from '../lib/demo/demoData.ts'
 import type { ScanResult } from '../lib/security/types.ts'
+import { isBinaryUpload } from '../lib/binary/detect.ts'
 import { formatBytes, formatNumber, shortHash } from '../lib/format.ts'
 import { Badge, Panel, ProgressBar } from './ui.tsx'
 import { Icon } from './Icon.tsx'
@@ -15,6 +16,7 @@ export function UploadPanel({
   progress,
   scanError,
   onLoadText,
+  onLoadBinary,
   onClear,
 }: {
   config: PublicConfig | null
@@ -26,6 +28,14 @@ export function UploadPanel({
   onLoadText: (input: {
     fileName: string
     text: string
+    sizeBytes: number
+    source: UploadSource
+    mimeType: string | null
+    lastModified: number | null
+  }) => void
+  onLoadBinary: (input: {
+    fileName: string
+    buffer: ArrayBuffer
     sizeBytes: number
     source: UploadSource
     mimeType: string | null
@@ -53,9 +63,23 @@ export function UploadPanel({
       })
       return
     }
-    const text = await picked.text()
+    const buffer = await picked.arrayBuffer()
+    const bytes = new Uint8Array(buffer)
+    const fileName = picked.name || 'evidence.txt'
+    if (isBinaryUpload(fileName, bytes)) {
+      onLoadBinary({
+        fileName,
+        buffer,
+        sizeBytes: picked.size,
+        source: 'upload',
+        mimeType: picked.type || null,
+        lastModified: picked.lastModified,
+      })
+      return
+    }
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer).replace(/^\uFEFF/, '')
     onLoadText({
-      fileName: picked.name || 'evidence.txt',
+      fileName,
       text,
       sizeBytes: picked.size,
       source: 'upload',
@@ -81,7 +105,7 @@ export function UploadPanel({
   return (
     <Panel
       title="Evidence"
-      subtitle="Upload, drop or paste a HAR, JSON, log or any text file. Scanning happens locally in a Web Worker."
+      subtitle="Upload, drop or paste a HAR, JSON, log, text file or Windows binary (EXE/COM/DLL). Scanning and static analysis happen locally in a Web Worker."
       icon="upload"
       actions={
         file ? (
@@ -206,20 +230,38 @@ export function UploadPanel({
             <div className="file-name-row">
               <strong className="file-name">{file.fileName}</strong>
               <Badge tone="neutral">{file.source}</Badge>
-              {scanResult ? <Badge tone="info">{scanResult.format.toUpperCase()}</Badge> : null}
+              {scanResult ? (
+                <Badge tone="info" {...(scanResult.meta.binary ? { title: scanResult.meta.binary.label } : {})}>
+                  {scanResult.meta.binary
+                    ? `${scanResult.meta.binary.kind.toUpperCase()} · ${scanResult.meta.binary.architecture ?? 'binary'}`
+                    : scanResult.format.toUpperCase()}
+                </Badge>
+              ) : null}
               {scanning ? <Badge tone="accent">scanning</Badge> : null}
             </div>
             <div className="file-meta">
               <span>{formatBytes(file.sizeBytes)}</span>
               <span>{file.mimeType || 'unknown MIME'}</span>
-              {scanResult ? <span>{formatNumber(scanResult.meta.lines)} lines</span> : null}
+              {scanResult ? (
+                <span>
+                  {formatNumber(scanResult.meta.lines)} {scanResult.meta.binary ? 'report lines' : 'lines'}
+                </span>
+              ) : null}
               {scanResult ? <span>sha256:{shortHash(scanResult.meta.originalSha256, 12)}</span> : null}
+              {scanResult?.meta.binary ? <span>{formatNumber(scanResult.meta.binary.stringCount)} strings</span> : null}
+              {scanResult?.meta.binary ? <span>{formatNumber(scanResult.meta.binary.indicators.length)} indicators</span> : null}
             </div>
             {scanResult ? (
               <div className="file-meta fine-print">
                 Scanned locally in {scanResult.meta.durationMs} ms · {formatNumber(scanResult.counts.total)} findings ·{' '}
                 {formatNumber(scanResult.duplicateValues)} duplicate occurrence{scanResult.duplicateValues === 1 ? '' : 's'} reused placeholders ·{' '}
                 {scanning ? '' : 'original not uploaded'}
+              </div>
+            ) : null}
+            {scanResult?.meta.binary ? (
+              <div className="file-meta fine-print">
+                Static binary analysis only: {scanResult.meta.binary.label}. Original binary stays in the browser and is never sent to the model; only this
+                sanitized text report can be downloaded or approved for egress.
               </div>
             ) : null}
           </div>

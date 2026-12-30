@@ -4,6 +4,28 @@ export type FindingDecision = 'unreviewed' | 'redact' | 'keep' | 'false-positive
 
 export type DocumentFormat = 'har' | 'json' | 'log' | 'text'
 
+export type UploadSourceKind = 'text' | 'binary'
+
+export interface BinaryInfo {
+  kind: 'pe' | 'mz' | 'com' | 'binary'
+  label: string
+  sizeBytes: number
+  sha256: string
+  architecture: string | null
+  machine: string | null
+  isDll: boolean
+  timestamp: string | null
+  subsystem: string | null
+  signed: boolean | null
+  entryPoint: string | null
+  sectionCount: number
+  importCount: number
+  exportCount: number
+  stringCount: number
+  indicators: string[]
+  reportTruncated: boolean
+}
+
 export type ScanSource = 'builtin' | 'custom' | 'entropy'
 
 export type SecretCategory =
@@ -109,6 +131,8 @@ export interface ScanCounts {
 export interface ScanMeta {
   fileName: string
   format: DocumentFormat
+  sourceKind?: UploadSourceKind
+  binary?: BinaryInfo
   sizeBytes: number
   lines: number
   originalSha256: string
@@ -144,6 +168,8 @@ export interface AuditSummary {
   generatedAt: string
   fileName: string
   format: DocumentFormat
+  sourceKind?: UploadSourceKind
+  binary?: Pick<BinaryInfo, 'kind' | 'label' | 'sha256' | 'architecture' | 'indicators' | 'stringCount'>
   originalBytes: number
   sanitizedBytes: number
   originalSha256: string

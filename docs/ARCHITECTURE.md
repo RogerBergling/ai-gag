@@ -9,12 +9,16 @@
 ```text
 Browser tab (untrusted input, trusted execution boundary for raw data)
   File/paste ──► scan.worker.ts
-                   ├─ detectFormat (HAR / JSON / text)
-                   ├─ scanStringContent (patterns, URL/cookies, encoded values, PII, entropy, custom rules)
-                   ├─ JSON tree walker (paths, headers/cookies/query/form objects, embedded JSON/base64)
-                   ├─ overlap resolution + allowlist hash filtering + placeholder mapping
+                   ├─ text path: detectFormat (HAR / JSON / text)
+                   │    ├─ scanStringContent (patterns, URL/cookies, encoded values, PII, entropy, custom rules)
+                   │    ├─ JSON tree walker (paths, headers/cookies/query/form objects, embedded JSON/base64)
+                   │    └─ overlap resolution + allowlist hash filtering + placeholder mapping
+                   ├─ binary path (EXE/PE/MZ/COM): isBinaryUpload ──► analyzeBinary
+                   │    ├─ bounded PE header/section/import/export/overlay parsing
+                   │    ├─ entropy, ASCII + UTF-16LE strings, heuristic indicators
+                   │    └─ local text report ──► analyzeDocument (same secret scanner as text path)
                    ├─ redactDocument (text spans or edit-tree JSON transforms)
-                   └─ audit + SHA-256 + side-by-side diff
+                   └─ audit + SHA-256 + side-by-side diff (binary metadata added to audit)
   Main thread ──► findings table + review popup + policy/rules/allowlist UI
               ──► exact sanitized preview + download/export
               ──► question + explicit approval
@@ -54,8 +58,17 @@ OpenCode server (cwd /workspace, /etc/opencode/opencode.json denies all tools)
 | `engine.ts` | Format detection, recursive HAR/JSON walker, overlap resolution, stable IDs, placeholder assignment, allowlist filtering, redaction edit tree, preview diff, audit summary |
 | `diff.ts` | Bounded side-by-side line diff for previews |
 | `sha256.ts` | Web Crypto SHA-256 + salted finding value hash (`sha256("ruleId\nrawValue")`) |
-| `filenames.ts` | Basename/extension sanitization and download names |
+| `filenames.ts` | Basename/extension sanitization, redacted download names and `.binary-analysis.txt` report names |
 | `text.ts` | Control-character stripping without regex control escapes |
+
+### Binary static analysis
+
+`src/lib/binary/` handles Windows executable/dump evidence locally in the Worker, without executing or uploading the binary:
+
+- **`detect.ts`** — extension/MZ-magic routing for `.exe`, `.com`, `.dll`, `.sys`, `.scr`, `.ocx`, `.cpl`, `.drv`, `.efi` and MZ-PE files. Binary uploads are read as an `ArrayBuffer` and sent only to the Worker.
+- **`analyze.ts`** — `analyzeBinary` performs bounded static parsing: PE/COFF optional header (PE32/PE32+), machine/architecture, compile timestamp, subsystem, entry point, image base, DLL characteristics, Authenticode certificate-table presence (not verified), section table with entropy and R/W/X flags, imports/exports, overlay size, ASCII/UTF-16LE strings and heuristic indicators (notable APIs, W+X sections, high-entropy sections/files, embedded URLs/emails/scripts). DOS `.com` and MZ-without-PE inputs get entropy/string/indicator analysis.
+- **Report → shared scanner** — the analyzer emits a deterministic text report (file hashes/size, headers, sections, imports/exports, indicators, strings, notes) capped at 450,000 chars. `analyzeBinaryDocument` runs `analyzeDocument` over that text and attaches `meta.sourceKind = 'binary'` plus `meta.binary` metadata. Redaction, preview, audit, approval and the server gate therefore use the normal text path; the original binary is never persisted or sent. Sanitized downloads use `.binary-analysis.txt`; safe filename sanitization turns the server attachment into a `.txt` file, and the server audit whitelists only the binary metadata summary.
+- **Limits** — up to 1,200 strings (4+ printable chars, 300 chars each), 64 MiB string scan, 128 sections, 128 import DLLs/500 functions, 200 exports, 4 MiB per-section / 16 MiB total section / 8 MiB overall entropy samples. Truncation is surfaced as a warning. Static analysis only: no execution, disassembly, unpacking, sandboxing, signature verification or malware verdict.
 
 ### Format handling
 
@@ -84,7 +97,7 @@ Editing the sanitized text marks the manual draft dirty and clears the effective
 | --- | --- |
 | `config.ts` | Parses env vars, clamps limits, derives `maxAttachmentBytes`, validates live AI requirements |
 | `app.ts` | HTTP routing, static SPA with CSP/security headers, SSE streaming, rate limiting, same-origin checks, metadata endpoints |
-| `gate.ts` | Approval/artifact validation, server-side re-scan, allowlist hash matching, audit sanitization/merge with server verification |
+| `gate.ts` | Approval/artifact validation, server-side re-scan, allowlist hash matching, audit sanitization/merge with server verification, whitelisted binary audit summary |
 | `workspace.ts` | Sanitized artifact writing under `/workspace/artifacts/<uuid>/<safeName>` (mode 0600/0700), path confinement, retention cleanup |
 | `store.ts` | SQLite schema: `sessions` + `audits`; metadata/audit only; follow-up audit rows; latest-audit subquery per session (no duplicate rows); cascade delete |
 | `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, latest-assistant baseline, prompt with `file://` attachment, assistant message polling with previous-message exclusion, session interrupt, cursor-paginated history extraction (questions unwrapped from `<question>`), best-effort delete |
@@ -132,7 +145,7 @@ When `DEMO_MODE=true`:
 ## Frontend state flow
 
 - `useScanWorker` owns one module Worker; requests are correlated by id with a 60s timeout. Scan progress events update a progress bar.
-- A new file resets scan/manual/chat state and starts a Worker scan. Policy, project, custom-rule or allowlist-project changes trigger a re-scan preserving decisions by stable finding ID.
+- A new file resets scan/manual/chat state and starts a Worker scan. Text files are decoded as UTF-8 and sent as text; binary uploads are kept as an `ArrayBuffer` only for the Worker's local static analysis. Binary `ScanMeta`/`BinaryInfo` drives the file badge, report notice and `.binary-analysis.txt` download name. Policy, project, custom-rule or allowlist-project changes trigger a re-scan preserving decisions by stable finding ID.
 - A redaction effect runs `worker.redact` whenever decisions change, updating the side-by-side preview, audit and effective payload. Raw secrets never cross the Worker boundary in public findings; the sanitized string itself is returned for the approved preview/download/send path (and stays in tab memory).
 - `effective` is non-null only when no high-confidence finding remains unresolved/kept raw and any manual edit has been re-scanned clean; this gates download, copy, approval checkbox and send.
 - History loading fetches metadata/messages from `/api/sessions/:id`; sending with an active session appends to that OpenCode session (new artifact appended to workspace, new audit row, model switched if needed). App DB never stores chat text.

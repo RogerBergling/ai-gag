@@ -9,6 +9,7 @@ import { DemoStore } from './demo.ts'
 import type { OpenCodeClientLike } from './opencode-client.ts'
 import { MetadataStore } from './store.ts'
 import { WorkspaceManager } from './workspace.ts'
+import { analyzeBinaryDocument } from '../src/lib/binary/analyze.ts'
 import { analyzeDocument, redactDocument } from '../src/lib/security/engine.ts'
 import { defaultPolicy } from '../src/lib/security/policy.ts'
 import type { PublicModel } from '../src/lib/ai/types.ts'
@@ -325,6 +326,79 @@ describe('server-side send gate and live OpenCode flow', () => {
     expect(logText).not.toContain(DEMO_JWT)
     expect(logText).not.toContain(DEMO_PASSWORD)
     expect(logText).not.toContain(DEMO_SK_KEY)
+  })
+
+  it('accepts an approved DOS COM static report, stores it as .txt and whitelists binary audit metadata', async () => {
+    const harness = await makeHarness()
+    const payload =
+      'DOS COM demo password=server-com-secret-123 https://demo:demo-pass@downloads.example.test/p?token=COM_SERVER_TOKEN_999 PowerShell -enc AAAA'
+    const bytes = new Uint8Array(payload.length + 16)
+    for (let index = 0; index < payload.length; index += 1) bytes[index] = payload.charCodeAt(index)
+    const policy = defaultPolicy()
+    const analysis = await analyzeBinaryDocument(bytes, 'sample.com', policy)
+    const decisions = Object.fromEntries(
+      analysis.result.findings.map((finding) => [finding.id, 'redact' as const]),
+    )
+    const redaction = await redactDocument(analysis, decisions)
+    const body = {
+      question: 'What does this binary report show?',
+      model: 'deepseek-v4.1-flash',
+      project: 'unit-test',
+      fileName: 'sample.com',
+      format: analysis.format,
+      content: redaction.sanitized,
+      sha256: redaction.sanitizedSha256,
+      originalSha256: redaction.audit.originalSha256,
+      originalBytes: redaction.audit.originalBytes,
+      policy: {
+        profile: policy.profile,
+        pii: policy.pii,
+        entropy: policy.entropy,
+        customRules: policy.customRules,
+        allowlistCount: 0,
+      },
+      allowlistHashes: redaction.allowlistHashes,
+      audit: {
+        ...redaction.audit,
+        binary: {
+          ...redaction.audit.binary,
+          rawBinaryBase64: 'U0VDUkVUX09SSUdJTkFMX0JJTkFSWV9CQVNFNjQ=',
+          unexpectedField: 'must-not-persist',
+        },
+      },
+      approval: {
+        approved: true,
+        approvedAt: '2026-12-30T12:00:00.000Z',
+        unreviewedHighConfidence: 0,
+      },
+    }
+
+    const result = await jsonRequest(harness.base, '/api/ai/ask', postJson(body))
+    expect(result.response.status).toBe(200)
+    const prompt = harness.promptCalls[0] as Record<string, any>
+    expect(prompt.fileUri).toContain('/sample.txt')
+    expect(prompt.text).not.toContain('server-com-secret-123')
+    expect(prompt.text).not.toContain('COM_SERVER_TOKEN_999')
+    const filePath = decodeURIComponent(new URL(prompt.fileUri).pathname)
+    const written = await fs.readFile(filePath, 'utf8')
+    expect(written).toContain('ai-gag binary static analysis report')
+    expect(written).toContain('[REDACTED:')
+    expect(written).not.toContain('server-com-secret-123')
+    expect(written).not.toContain('COM_SERVER_TOKEN_999')
+
+    const sessions = await jsonRequest(harness.base, '/api/sessions')
+    expect(sessions.response.status).toBe(200)
+    const session = sessions.body.sessions[0]
+    expect(session.fileName).toBe('sample.txt')
+    expect(session.audit.sourceKind).toBe('binary')
+    expect(session.audit.binary.kind).toBe('com')
+    expect(session.audit.binary.architecture).toBe('16-bit DOS COM')
+    expect(session.audit.binary.sha256).toBe(analysis.result.meta.binary?.sha256)
+    expect(session.audit.binary.indicators.some((item: string) => item.startsWith('Command/script indicators'))).toBe(true)
+    expect(session.audit.binary.rawBinaryBase64).toBeUndefined()
+    expect(session.audit.binary.unexpectedField).toBeUndefined()
+    expect(JSON.stringify(sessions.body)).not.toContain('server-com-secret-123')
+    expect(JSON.stringify(sessions.body)).not.toContain('U0VDUkVUX09SSUdJTkFMX0JJTkFSWV9CQVNFNjQ=')
   })
 
   it('streams session, delta and done SSE events and never leaks hidden event fields', async () => {

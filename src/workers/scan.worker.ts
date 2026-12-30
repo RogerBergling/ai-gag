@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { analyzeBinaryDocument } from '../lib/binary/analyze.ts'
 import { analyzeDocument, redactDocument } from '../lib/security/engine.ts'
 import type { DocumentAnalysis } from '../lib/security/types.ts'
 import type { WorkerRequest, WorkerResponse } from './protocol.ts'
@@ -21,12 +22,23 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const request = event.data
   try {
     if (request.type === 'scan' || request.type === 'rescan') {
-      post({ type: 'progress', id: request.id, percent: 12, label: 'Parsing document locally' })
-      const analysis = await analyzeDocument(request.text, {
-        fileName: request.fileName,
-        policy: request.policy,
-        ...(request.type === 'rescan' ? { formatHint: request.formatHint } : request.formatHint ? { formatHint: request.formatHint } : {}),
-      })
+      let analysis: DocumentAnalysis
+      if (request.type === 'scan' && request.binary) {
+        analysis = await analyzeBinaryDocument(new Uint8Array(request.binary), request.fileName, request.policy, (percent, label) =>
+          post({ type: 'progress', id: request.id, percent, label }),
+        )
+      } else {
+        post({ type: 'progress', id: request.id, percent: 12, label: 'Parsing document locally' })
+        analysis = await analyzeDocument(request.text ?? '', {
+          fileName: request.fileName,
+          policy: request.policy,
+          ...(request.type === 'rescan'
+            ? { formatHint: request.formatHint }
+            : request.formatHint
+              ? { formatHint: request.formatHint }
+              : {}),
+        })
+      }
       post({ type: 'progress', id: request.id, percent: 82, label: 'Finalizing findings and hashes' })
       analyses.set(analysis.scanId, analysis)
       pruneAnalyses()

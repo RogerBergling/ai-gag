@@ -1,5 +1,5 @@
 import type { EffectiveOutput, ManualEditState } from '../lib/appTypes.ts'
-import type { FindingDecision, PublicFinding } from '../lib/security/types.ts'
+import type { BinaryInfo, FindingDecision, PublicFinding } from '../lib/security/types.ts'
 import { isAllowlistableFinding, isBlockingFinding } from '../lib/security/policy.ts'
 import { formatBytes, formatNumber, formatTimestamp, severityLabel, shortHash } from '../lib/format.ts'
 import { Badge, Panel, Spinner } from './ui.tsx'
@@ -154,6 +154,7 @@ function RescanFindings({
 
 export function PreviewPanel({
   fileName,
+  binaryInfo,
   locked,
   unreviewedHigh,
   redactionLoading,
@@ -174,6 +175,7 @@ export function PreviewPanel({
   onDownloadAudit,
 }: {
   fileName: string
+  binaryInfo: BinaryInfo | null
   locked: boolean
   unreviewedHigh: number
   redactionLoading: boolean
@@ -239,6 +241,17 @@ export function PreviewPanel({
         </div>
       }
     >
+      {binaryInfo ? (
+        <div className="notice notice-info compact">
+          <Icon name="shield" size={15} />
+          <span>
+            <strong>Binary static analysis report:</strong> {binaryInfo.label} · {formatNumber(binaryInfo.stringCount)} strings ·{' '}
+            {formatNumber(binaryInfo.indicators.length)} indicator{binaryInfo.indicators.length === 1 ? '' : 's'}. The original binary stays in this
+            browser and is never sent to the server or model; only this sanitized text report can be downloaded (as{' '}
+            <span className="mono">.binary-analysis.txt</span>) or approved for egress.
+          </span>
+        </div>
+      ) : null}
       {manual ? (
         <div className="manual-editor">
           <div className="manual-head">

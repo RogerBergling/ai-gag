@@ -27,3 +27,9 @@ export function redactedDownloadName(input: string): string {
   const stem = name.slice(0, name.length - extension.length)
   return `${stem}.redacted${extension}`
 }
+
+export function binaryReportDownloadName(input: string): string {
+  const { name, extension } = safeEvidenceFileName(input)
+  const stem = name.slice(0, name.length - extension.length)
+  return `${stem}.binary-analysis.txt`
+}

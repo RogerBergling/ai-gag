@@ -6,6 +6,8 @@ export interface LoadedFile {
   uploadId: string
   fileName: string
   text: string
+  binary: ArrayBuffer | null
+  sourceKind: 'text' | 'binary'
   sizeBytes: number
   source: UploadSource
   mimeType: string | null

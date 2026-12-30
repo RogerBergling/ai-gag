@@ -4,7 +4,8 @@ export type WorkerRequest =
   | {
       id: number
       type: 'scan'
-      text: string
+      text?: string
+      binary?: ArrayBuffer
       fileName: string
       policy: ScanPolicy
       formatHint?: DocumentFormat

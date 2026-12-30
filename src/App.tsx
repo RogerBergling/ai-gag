@@ -20,7 +20,7 @@ import {
 } from './lib/security/policy.ts'
 import { buildSideBySideDiff } from './lib/security/diff.ts'
 import type { AuditSummary, FindingDecision, ScanPolicy, ScanResult } from './lib/security/types.ts'
-import { redactedDownloadName } from './lib/security/filenames.ts'
+import { binaryReportDownloadName, redactedDownloadName } from './lib/security/filenames.ts'
 import { randomUUID } from './lib/security/random.ts'
 import { useScanWorker } from './hooks/useScanWorker.ts'
 import { copyText, downloadText } from './lib/download.ts'
@@ -222,14 +222,15 @@ export default function App() {
       setScanProgress({ percent: 3, label: 'Starting local Web Worker…' })
       try {
         const policy = buildScanPolicy(nextPolicyUi, nextProject)
-        const result = await workerScan(
-          { fileName: targetFile.fileName, text: targetFile.text, policy },
-          {
-            onProgress: (percent, label) => {
-              if (scanTokenRef.current === token) setScanProgress({ percent, label })
-            },
+        const scanInput =
+          targetFile.sourceKind === 'binary' && targetFile.binary
+            ? { fileName: targetFile.fileName, binary: targetFile.binary, policy }
+            : { fileName: targetFile.fileName, text: targetFile.text, policy }
+        const result = await workerScan(scanInput, {
+          onProgress: (percent, label) => {
+            if (scanTokenRef.current === token) setScanProgress({ percent, label })
           },
-        )
+        })
         if (scanTokenRef.current !== token) return
         const decisions: Record<string, FindingDecision> = {}
         for (const finding of result.findings) {
@@ -279,7 +280,55 @@ export default function App() {
         uploadId: randomUUID(),
         fileName: input.fileName || 'evidence.txt',
         text: input.text,
+        binary: null,
+        sourceKind: 'text',
         sizeBytes: new TextEncoder().encode(input.text).byteLength,
+        source: input.source,
+        mimeType: input.mimeType,
+        lastModified: input.lastModified,
+      }
+      setFile(loaded)
+      setScanState(null)
+      setManual(null)
+      setScanError(null)
+      setAnswerError(null)
+      setQuestion('')
+      setApproval(false)
+      setLastAudit(null)
+      setActiveSessionId(null)
+      setChatMessages([])
+      void performScan(loaded, policyUi, activeProject)
+    },
+    [activeProject, config?.maxUploadMb, performScan, policyUi],
+  )
+
+  const handleLoadBinary = useCallback(
+    (input: {
+      fileName: string
+      buffer: ArrayBuffer
+      sizeBytes: number
+      source: UploadSource
+      mimeType: string | null
+      lastModified: number | null
+    }) => {
+      const maxBytes = (config?.maxUploadMb ?? 20) * 1024 * 1024
+      if (input.sizeBytes > maxBytes) {
+        setScanError(
+          `File is ${formatNumber(Math.ceil(input.sizeBytes / (1024 * 1024)))} MiB, above MAX_UPLOAD_MB (${config?.maxUploadMb ?? 20} MiB). Increase MAX_UPLOAD_MB in .env and restart the app.`,
+        )
+        return
+      }
+      if (input.buffer.byteLength === 0) {
+        setScanError('The selected binary file is empty.')
+        return
+      }
+      const loaded: LoadedFile = {
+        uploadId: randomUUID(),
+        fileName: input.fileName || 'binary.bin',
+        text: '',
+        binary: input.buffer,
+        sourceKind: 'binary',
+        sizeBytes: input.buffer.byteLength,
         source: input.source,
         mimeType: input.mimeType,
         lastModified: input.lastModified,
@@ -835,11 +884,15 @@ export default function App() {
 
   const handleDownloadSanitized = useCallback(() => {
     if (!effective || !file) return
-    const name = redactedDownloadName(file.fileName)
-    const mime = scanState?.result.format === 'har' || scanState?.result.format === 'json' ? 'application/json;charset=utf-8' : 'text/plain;charset=utf-8'
+    const binary = Boolean(scanState?.result.meta.binary)
+    const name = binary ? binaryReportDownloadName(file.fileName) : redactedDownloadName(file.fileName)
+    const mime =
+      !binary && (scanState?.result.format === 'har' || scanState?.result.format === 'json')
+        ? 'application/json;charset=utf-8'
+        : 'text/plain;charset=utf-8'
     downloadText(name, effective.sanitized, mime)
     notify(`Downloaded ${name}`)
-  }, [effective, file, notify, scanState?.result.format])
+  }, [effective, file, notify, scanState?.result.format, scanState?.result.meta.binary])
 
   const handleCopySanitized = useCallback(async () => {
     if (!effective) return
@@ -849,7 +902,10 @@ export default function App() {
 
   const handleDownloadAudit = useCallback(() => {
     if (!effective || !file) return
-    const base = redactedDownloadName(file.fileName).replace(/\.[^.]+$/, '')
+    const reportName = scanState?.result.meta.binary
+      ? binaryReportDownloadName(file.fileName)
+      : redactedDownloadName(file.fileName)
+    const base = reportName.replace(/\.[^.]+$/, '')
     downloadText(
       `${base}.audit.json`,
       JSON.stringify(
@@ -865,7 +921,7 @@ export default function App() {
       'application/json;charset=utf-8',
     )
     notify('Downloaded audit summary (no secret values).')
-  }, [config?.appVersion, effective, file, notify])
+  }, [config?.appVersion, effective, file, notify, scanState?.result.meta.binary])
 
   const handleCopyAnswer = useCallback(async () => {
     const last = [...chatMessages].reverse().find((message) => message.role === 'assistant' && message.content.trim())
@@ -968,6 +1024,7 @@ export default function App() {
             progress={scanProgress}
             scanError={scanError}
             onLoadText={handleLoadText}
+            onLoadBinary={handleLoadBinary}
             onClear={() => {
               setFile(null)
               setScanState(null)
@@ -999,6 +1056,7 @@ export default function App() {
           {scanState ? (
             <PreviewPanel
               fileName={file?.fileName ?? scanState.result.meta.fileName}
+              binaryInfo={scanState.result.meta.binary ?? null}
               locked={locked}
               unreviewedHigh={highPending}
               redactionLoading={redactionLoading}
