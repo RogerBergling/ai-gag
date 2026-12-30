@@ -1,8 +1,6 @@
-name: ai-gag
-
 # Run with:
 #   cp .env.example .env
-#   docker compose up -d --build
+#   docker compose up -d
 #
 # Demo mode (safe to show anyone; simulated answers, no external requests):
 #   set DEMO_MODE=true and AI_ENABLED=false in .env
@@ -10,6 +8,13 @@ name: ai-gag
 # Live OpenCode Go gateway:
 #   set DEMO_MODE=false, AI_ENABLED=true, OPENCODE_API_KEY=... and a long
 #   OPENCODE_PASSWORD=... in .env, then restart.
+#
+# Multiple instances on one host (e.g. demo + production):
+#   Each instance needs its own project name, env file, host port and network
+#   subnet. Use `docker compose --env-file .env.demo up -d` with a separate env
+#   file that sets COMPOSE_PROJECT_NAME, AI_GAG_ENV_FILE, AI_GAG_PORT and
+#   AI_GAG_SUBNET. Container names are project-scoped, so instances no longer
+#   overwrite/stop each other.
 #
 # The original uploads never reach either container. Only the approved,
 # sanitized artifact is written to the shared sanitized-workspace volume, which
@@ -21,10 +26,9 @@ services:
     image: ${AI_GAG_IMAGE:-ghcr.io/rogerbergling/ai-gag:latest}
     build:
       context: .
-    container_name: ai-gag
     restart: unless-stopped
     env_file:
-      - path: .env
+      - path: ${AI_GAG_ENV_FILE:-.env}
         required: false
     environment:
       HOST: 0.0.0.0
@@ -74,10 +78,9 @@ services:
     image: ${AI_GAG_OPENCODE_IMAGE:-ghcr.io/rogerbergling/ai-gag-opencode:latest}
     build:
       context: ./opencode
-    container_name: ai-gag-opencode
     restart: unless-stopped
     env_file:
-      - path: .env
+      - path: ${AI_GAG_ENV_FILE:-.env}
         required: false
     environment:
       HOME: /data

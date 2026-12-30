@@ -209,49 +209,81 @@ jobs:
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST http://127.0.0.1:8080/)
           test "$status" = "405"
 
-      - name: Smoke test compose stack (app + OpenCode gateway)
+      - name: Smoke test two compose projects side by side
         run: |
           set -euo pipefail
           cat > .env <<'EOF'
+          COMPOSE_PROJECT_NAME=ai-gag-ci
+          AI_GAG_ENV_FILE=.env
           AI_GAG_IMAGE=ai-gag:ci
           AI_GAG_OPENCODE_IMAGE=ai-gag-opencode:ci
-          DEMO_MODE=true
+          DEMO_MODE=false
           AI_ENABLED=false
           OPENCODE_PASSWORD=ci-opencode-password
           OPENCODE_API_KEY=
           MAX_UPLOAD_MB=20
           AI_GAG_BIND=127.0.0.1
           AI_GAG_PORT=18080
+          AI_GAG_SUBNET=192.0.2.0/24
+          EOF
+          cat > .env.demo <<'EOF'
+          COMPOSE_PROJECT_NAME=ai-gag-ci-demo
+          AI_GAG_ENV_FILE=.env.demo
+          AI_GAG_IMAGE=ai-gag:ci
+          AI_GAG_OPENCODE_IMAGE=ai-gag-opencode:ci
+          DEMO_MODE=true
+          AI_ENABLED=false
+          OPENCODE_PASSWORD=ci-demo-password
+          OPENCODE_API_KEY=
+          MAX_UPLOAD_MB=20
+          AI_GAG_BIND=127.0.0.1
+          AI_GAG_PORT=18081
+          AI_GAG_SUBNET=198.51.100.0/24
           EOF
           cleanup() {
             status=$?
             trap - EXIT
             if [ "$status" -ne 0 ]; then
               docker compose --env-file .env logs || true
+              docker compose --env-file .env.demo logs || true
             fi
+            docker compose --env-file .env.demo down -v --remove-orphans >/dev/null 2>&1 || true
             docker compose --env-file .env down -v --remove-orphans >/dev/null 2>&1 || true
-            rm -f .env
+            rm -f .env .env.demo
             exit "$status"
           }
           trap cleanup EXIT
 
           docker compose --env-file .env up -d --no-build
-          for attempt in $(seq 1 45); do
-            if curl --fail --silent http://127.0.0.1:18080/healthz | grep -q '^ok$'; then
-              break
-            fi
-            sleep 2
+          docker compose --env-file .env.demo up -d --no-build
+
+          for port in 18080 18081; do
+            for attempt in $(seq 1 45); do
+              if curl --fail --silent "http://127.0.0.1:${port}/healthz" | grep -q '^ok$'; then
+                break
+              fi
+              sleep 2
+            done
+            curl --fail --silent "http://127.0.0.1:${port}/healthz" | grep -q '^ok$'
           done
 
-          curl --fail --silent http://127.0.0.1:18080/healthz | grep -q '^ok$'
-          curl --fail --silent http://127.0.0.1:18080/api/config | grep -q '"demoMode":true'
-          test "$(docker exec ai-gag-opencode id -u)" = "1000"
-          docker exec ai-gag-opencode test -f /etc/opencode/opencode.json
-          docker exec ai-gag-opencode grep -q '"effect": "deny"' /etc/opencode/opencode.json
-          for attempt in $(seq 1 30); do
-            if [ "$(docker inspect --format '{{.State.Health.Status}}' ai-gag-opencode)" = "healthy" ]; then
-              break
-            fi
-            sleep 2
+          curl --fail --silent http://127.0.0.1:18080/api/config | grep -q '"demoMode":false'
+          curl --fail --silent http://127.0.0.1:18081/api/config | grep -q '"demoMode":true'
+
+          prod_opencode=$(docker compose --env-file .env ps -q opencode)
+          demo_opencode=$(docker compose --env-file .env.demo ps -q opencode)
+          test -n "$prod_opencode"
+          test -n "$demo_opencode"
+          test "$prod_opencode" != "$demo_opencode"
+          test "$(docker exec "$prod_opencode" id -u)" = "1000"
+          docker exec "$prod_opencode" test -f /etc/opencode/opencode.json
+          docker exec "$prod_opencode" grep -q '"effect": "deny"' /etc/opencode/opencode.json
+          for container in "$prod_opencode" "$demo_opencode"; do
+            for attempt in $(seq 1 30); do
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' "$container")" = "healthy" ]; then
+                break
+              fi
+              sleep 2
+            done
+            test "$(docker inspect --format '{{.State.Health.Status}}' "$container")" = "healthy"
           done
-          test "$(docker inspect --format '{{.State.Health.Status}}' ai-gag-opencode)" = "healthy"

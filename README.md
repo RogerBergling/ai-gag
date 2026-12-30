@@ -113,6 +113,41 @@ The app container serves the SPA and API on loopback `127.0.0.1:8080`. The inter
 
 There is intentionally **no application login** — the deployment is designed for an internal/loopback network. Put TLS and authentication (reverse proxy, SSO, VPN) in front of any shared deployment. Demo mode is safe to expose because it uses fake data and simulated AI, but still keep a public demo instance separate with `AI_ENABLED=false` and an empty Go key.
 
+### Running production and demo side by side
+
+Each instance needs its own Compose project name, env file, host port and subnet. This repo includes `.env.demo.example` for a demo instance beside production:
+
+```bash
+# Production / main instance (port 8080, project ai-gag, subnet 192.0.2.0/24)
+cp .env.example .env
+# edit .env (DEMO_MODE=false, AI_ENABLED=true, OPENCODE_API_KEY=..., OPENCODE_PASSWORD=...)
+docker compose up -d
+
+# Demo instance on the same host (port 8081, project ai-gag-demo, subnet 198.51.100.0/24)
+cp .env.demo.example .env.demo
+docker compose --env-file .env.demo up -d
+```
+
+The demo env sets:
+
+```dotenv
+COMPOSE_PROJECT_NAME=ai-gag-demo
+AI_GAG_ENV_FILE=.env.demo
+AI_GAG_BIND=127.0.0.1
+AI_GAG_PORT=8081
+AI_GAG_SUBNET=198.51.100.0/24
+DEMO_MODE=true
+AI_ENABLED=false
+```
+
+`COMPOSE_PROJECT_NAME` isolates container names, networks and volumes; `AI_GAG_ENV_FILE` tells each stack which env file to pass to its containers; `AI_GAG_PORT` gives each instance its own host port; `AI_GAG_SUBNET` gives each stack a non-overlapping network CIDR. Container names are project-scoped (no fixed `container_name`), so recreating one instance never stops the other.
+
+If upgrading from the older fixed-name compose, remove the old containers once before starting the two project-scoped stacks:
+
+```bash
+docker rm -f ai-gag ai-gag-opencode 2>/dev/null || true
+```
+
 ### Container images
 
 Published by GitHub Actions to GitHub Container Registry:
@@ -166,7 +201,9 @@ node scripts/capture-screenshots.mjs   # refresh README screenshots from demo mo
 | --- | --- | --- |
 | `AI_GAG_IMAGE` / `AI_GAG_OPENCODE_IMAGE` | GHCR `latest` | Container images used by Compose |
 | `AI_GAG_BIND` / `AI_GAG_PORT` | `127.0.0.1` / `8080` | Loopback bind and port for the app |
-| `AI_GAG_SUBNET` | `192.0.2.0/24` | Fixed Compose network subnet to avoid Docker default address-pool exhaustion; override if it overlaps your host |
+| `AI_GAG_SUBNET` | `192.0.2.0/24` | Fixed Compose network subnet to avoid Docker default address-pool exhaustion; each simultaneous instance needs a non-overlapping subnet |
+| `COMPOSE_PROJECT_NAME` | `ai-gag` | Compose project name; use a unique value per instance (e.g. `ai-gag-demo`) |
+| `AI_GAG_ENV_FILE` | `.env` | Service container env file; set to `.env.demo` when using `--env-file .env.demo` |
 | `DEMO_MODE` | `false` | Synthetic catalog/usage/history + simulated AI; no external calls, no artifact content sent |
 | `DEMO_AUTOLOAD_FIXTURE` | `true` | Auto-load the synthetic HAR when demo mode starts |
 | `AI_ENABLED` | `false` | Enable live AI calls; requires `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` |
@@ -316,7 +353,8 @@ scripts/                     server bundle, icon generation, screenshot capture
 .github/workflows/           CI (tests, Gitleaks, Playwright, Trivy, container smoke),
                              CodeQL, GHCR publish (multi-arch, SBOM, cosign)
 Dockerfile / compose.yaml    hardened app + internal OpenCode gateway
-.env.example                 documented runtime configuration
+.env.example                 documented runtime configuration (production/main)
+.env.demo.example            separate demo instance config for side-by-side runs
 ```
 
 ## Testing

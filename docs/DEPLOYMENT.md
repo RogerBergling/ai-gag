@@ -20,6 +20,23 @@ Both containers:
 
 The app binds to loopback by default. Put a TLS-terminating reverse proxy with authentication (SSO, OIDC, mTLS, VPN) in front for any shared use. There is no app login by design (internal-only), while demo mode is safe to expose because it never sends uploaded content or calls any model/external endpoint.
 
+## Running multiple instances on one host
+
+Do not reuse the same Compose project, env file, port or network subnet for two instances. A production + demo pair looks like:
+
+| Setting | Production | Demo |
+| --- | --- | --- |
+| Compose command | `docker compose --env-file .env up -d` | `docker compose --env-file .env.demo up -d` |
+| `COMPOSE_PROJECT_NAME` | `ai-gag` | `ai-gag-demo` |
+| `AI_GAG_ENV_FILE` | `.env` | `.env.demo` |
+| `AI_GAG_PORT` | `8080` | `8081` |
+| `AI_GAG_SUBNET` | `192.0.2.0/24` | `198.51.100.0/24` |
+| `DEMO_MODE` | `false` | `true` |
+| `AI_ENABLED` | `true` (with Go credentials) | `false` |
+| Containers / volumes / network | project-scoped `ai-gag` | project-scoped `ai-gag-demo` |
+
+The repo ships `.env.demo.example`; copy it to `.env.demo`. `compose.yaml` deliberately has no fixed `name` or `container_name`; if you still have containers from an older revision named `ai-gag` / `ai-gag-opencode`, remove them once (`docker rm -f ai-gag ai-gag-opencode`). Ports must differ, and subnets must not overlap (adjust `AI_GAG_SUBNET` if either RFC 5737 range conflicts with your host).
+
 ## Reverse proxy notes
 
 - Forward to `http://127.0.0.1:8080`.
@@ -63,9 +80,11 @@ The app serves synthetic fixtures, fictional model catalog/usage, seeded fake hi
 
 ## Troubleshooting
 
-### `all predefined address pools have been fully subnetted`
+### Starting production stops the demo (or `all predefined address pools...`)
 
-Docker has run out of address space in its default network pools (common on hosts with many old Compose projects). The Compose file requests an explicit subnet (`AI_GAG_SUBNET`, default `192.0.2.0/24`) so it no longer depends on the default pools. If that CIDR is already used on your host, either free unused Docker networks or choose a free CIDR:
+Two compose stacks with the same project name try to own the same containers/network/volumes; the old compose also used fixed container names. The current `compose.yaml` is project-scoped and requires each instance to use a unique `COMPOSE_PROJECT_NAME`, `AI_GAG_ENV_FILE`, `AI_GAG_PORT` and `AI_GAG_SUBNET` (see "Running multiple instances on one host"). Also remove old fixed-name containers if present (`docker rm -f ai-gag ai-gag-opencode`).
+
+If Docker reports exhausted default pools, Compose requests an explicit subnet (`AI_GAG_SUBNET`, default `192.0.2.0/24`). If that CIDR is already used on your host, either free unused Docker networks or choose a free CIDR:
 
 ```bash
 docker network ls
