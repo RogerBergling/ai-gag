@@ -23,12 +23,15 @@ export interface OpenCodeClientLike {
     fileName?: string
     description?: string
   }): Promise<{ id: string | null; created: number }>
+  latestAssistantMessageId(sessionId: string): Promise<string | null>
   waitForAnswer(input: {
     sessionId: string
     since: number
+    excludeMessageIds?: string[]
     onUpdate?: (text: string) => void
     signal?: AbortSignal
   }): Promise<OpenCodeAssistantResult>
+  interruptSession(sessionId: string): Promise<void>
   getMessages(sessionId: string): Promise<ChatMessage[]>
   deleteSession(sessionId: string): Promise<void>
   health(): Promise<{ ok: boolean; version?: string }>
@@ -62,7 +65,7 @@ function extractQuestion(text: string): string {
   return text.slice(0, 4000)
 }
 
-function lastAssistantFromPage(payload: unknown): AssistantMessage | null {
+function lastAssistantFromPage(payload: unknown, excludedIds: Set<string> = new Set()): AssistantMessage | null {
   if (!payload || typeof payload !== 'object') return null
   const record = payload as Record<string, unknown>
   const data = Array.isArray(record.data) ? record.data : []
@@ -71,6 +74,7 @@ function lastAssistantFromPage(payload: unknown): AssistantMessage | null {
     if (!item || typeof item !== 'object') continue
     const message = item as AssistantMessage
     if (message.type !== 'assistant') continue
+    if (message.id && excludedIds.has(message.id)) continue
     if (!latest) latest = message
     else if ((message.time?.created ?? 0) > (latest.time?.created ?? 0)) latest = message
   }
@@ -197,15 +201,46 @@ export class OpenCodeClient implements OpenCodeClientLike {
     return { id, created }
   }
 
+  async latestAssistantMessageId(sessionId: string): Promise<string | null> {
+    const payload = await this.requestJson(
+      `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=5`,
+      { method: 'GET' },
+      10_000,
+    )
+    if (!payload || typeof payload !== 'object') return null
+    const data = (payload as Record<string, unknown>).data
+    if (!Array.isArray(data)) return null
+    for (const item of data) {
+      if (!item || typeof item !== 'object') continue
+      const message = item as AssistantMessage
+      if (message.type === 'assistant' && typeof message.id === 'string') return message.id
+    }
+    return null
+  }
+
+  async interruptSession(sessionId: string): Promise<void> {
+    try {
+      await this.request(
+        `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+        { method: 'POST', body: '{}' },
+        10_000,
+      )
+    } catch {
+      // Best effort: cancellation must not mask the original error or hang.
+    }
+  }
+
   async waitForAnswer(input: {
     sessionId: string
     since: number
+    excludeMessageIds?: string[]
     onUpdate?: (text: string) => void
     signal?: AbortSignal
   }): Promise<OpenCodeAssistantResult> {
     const started = Date.now()
     let lastText = ''
     let lastMessage: AssistantMessage | null = null
+    const excludedIds = new Set(input.excludeMessageIds ?? [])
     const deadline = started + this.config.timeoutMs
     while (Date.now() < deadline) {
       if (input.signal?.aborted) {
@@ -220,11 +255,17 @@ export class OpenCodeClient implements OpenCodeClientLike {
         )
       } catch (error) {
         if (error instanceof OpenCodeError && error.code === 'cancelled') throw error
+        if (input.signal?.aborted) {
+          throw new OpenCodeError(499, 'cancelled', 'The request was cancelled.')
+        }
         await sleep(400)
         continue
       }
-      const assistant = lastAssistantFromPage(payload)
-      if (assistant && (assistant.time?.created ?? 0) >= input.since - 1000) {
+      const assistant = lastAssistantFromPage(payload, excludedIds)
+      // A new assistant message must be created at or after the prompt was
+      // accepted. Excluding the previous assistant ID prevents rapid follow-ups
+      // from returning the previous answer during the polling race.
+      if (assistant && (assistant.time?.created ?? 0) >= input.since) {
         lastMessage = assistant
         const text = messageText(assistant)
         if (text && text !== lastText) {
@@ -272,23 +313,34 @@ export class OpenCodeClient implements OpenCodeClientLike {
   }
 
   async getMessages(sessionId: string): Promise<ChatMessage[]> {
-    const payload = await this.requestJson(
-      `/api/session/${encodeURIComponent(sessionId)}/message?order=asc&limit=200`,
-      { method: 'GET' },
-      20_000,
-    )
-    const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
-    const data = Array.isArray(record.data) ? record.data : []
     const messages: ChatMessage[] = []
-    for (const item of data) {
-      if (!item || typeof item !== 'object') continue
-      const message = item as Record<string, unknown>
-      if (message.type === 'user' && typeof message.text === 'string') {
-        messages.push({ role: 'user', content: extractQuestion(message.text) })
-      } else if (message.type === 'assistant') {
-        const text = messageText(message as AssistantMessage)
-        if (text.trim()) messages.push({ role: 'assistant', content: text })
+    let cursor: string | null = null
+    for (let page = 0; page < 10; page += 1) {
+      const query = cursor
+        ? `?limit=200&cursor=${encodeURIComponent(cursor)}`
+        : '?order=asc&limit=200'
+      const payload = await this.requestJson(
+        `/api/session/${encodeURIComponent(sessionId)}/message${query}`,
+        { method: 'GET' },
+        20_000,
+      )
+      const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+      const data = Array.isArray(record.data) ? record.data : []
+      for (const item of data) {
+        if (!item || typeof item !== 'object') continue
+        const message = item as Record<string, unknown>
+        if (message.type === 'user' && typeof message.text === 'string') {
+          messages.push({ role: 'user', content: extractQuestion(message.text) })
+        } else if (message.type === 'assistant') {
+          const text = messageText(message as AssistantMessage)
+          if (text.trim()) messages.push({ role: 'assistant', content: text })
+        }
       }
+      const cursorRecord =
+        record.cursor && typeof record.cursor === 'object' ? (record.cursor as Record<string, unknown>) : null
+      const next = typeof cursorRecord?.next === 'string' && cursorRecord.next.length > 0 ? cursorRecord.next : null
+      if (!next || next === cursor) break
+      cursor = next
     }
     return messages.slice(-80)
   }

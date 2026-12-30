@@ -1,6 +1,6 @@
 import type { EffectiveOutput, ManualEditState } from '../lib/appTypes.ts'
 import type { FindingDecision, PublicFinding } from '../lib/security/types.ts'
-import { HIGH_CONFIDENCE_THRESHOLD } from '../lib/security/policy.ts'
+import { isAllowlistableFinding, isBlockingFinding } from '../lib/security/policy.ts'
 import { formatBytes, formatNumber, formatTimestamp, severityLabel, shortHash } from '../lib/format.ts'
 import { Badge, Panel, Spinner } from './ui.tsx'
 import { Icon } from './Icon.tsx'
@@ -92,7 +92,7 @@ function RescanFindings({
   }
   const decisionOf = (id: string) => decisions[id] ?? 'unreviewed'
   const unreviewedHigh = findings.filter(
-    (finding) => finding.confidence >= HIGH_CONFIDENCE_THRESHOLD && decisionOf(finding.id) === 'unreviewed',
+    (finding) => isBlockingFinding(finding) && decisionOf(finding.id) === 'unreviewed',
   ).length
   return (
     <div className="rescan-findings">
@@ -108,7 +108,8 @@ function RescanFindings({
       <ul className="rescan-list">
         {findings.slice(0, 100).map((finding) => {
           const decision = decisionOf(finding.id)
-          const high = finding.confidence >= HIGH_CONFIDENCE_THRESHOLD
+          const high = isBlockingFinding(finding)
+          const allowlistable = isAllowlistableFinding(finding)
           return (
             <li key={finding.id}>
               <div className="rescan-main">
@@ -135,6 +136,8 @@ function RescanFindings({
                 <button
                   type="button"
                   className={`btn btn-xs ${decision === 'false-positive' ? 'btn-info' : ''}`}
+                  disabled={!allowlistable}
+                  title={allowlistable ? 'Allowlist this false positive' : 'Core secret rules cannot be allowlisted; redact this finding.'}
                   onClick={() => onDecide(finding.id, 'false-positive')}
                 >
                   False positive
@@ -308,9 +311,9 @@ export function PreviewPanel({
           </div>
           <h3>Sanitized preview locked</h3>
           <p className="muted">
-            {formatNumber(unreviewedHigh)} high-confidence finding{unreviewedHigh === 1 ? '' : 's'} remain unreviewed. Redact them or mark them false
-            positive in the review popup; the exact sanitized payload, download and send controls unlock when no unreviewed high-confidence findings
-            remain. The original (masked) view is safe to inspect below.
+            {formatNumber(unreviewedHigh)} blocking high-confidence finding{unreviewedHigh === 1 ? '' : 's'} remain unresolved. Redact them in the
+            review popup (optional-PII/heuristic findings can be marked false positive); the exact sanitized payload, download and send controls unlock
+            when no blocking findings remain raw. The original (masked) view is safe to inspect below.
           </p>
           <button type="button" className="btn btn-primary" onClick={onOpenReview}>
             <Icon name="shield" size={15} /> Review high-confidence findings

@@ -70,10 +70,10 @@ If you run the app server and `opencode serve` directly on the host for live dev
 
 1. Browser confirms no unreviewed high-confidence findings remain, no high-confidence finding is kept raw, any manual edit is re-scanned clean, a question is entered, the model is chosen, and the explicit approval checkbox is ticked.
 2. Browser sends `POST /api/ai/stream` with the question, model id, project, filename, format, exact sanitized content, SHA-256, policy summary, custom rules, allowlist hashes, audit summary, approval object and optional `sessionId`.
-3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`). Remaining high-confidence findings must match allowlisted salted hashes. It never logs or returns content/matches.
+3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`). Remaining blocking findings are rejected; client allowlist hashes are honored only for optional-PII, entropy and custom-rule findings, never for core secret rules. It never logs or returns content/matches.
 4. Server writes the artifact to the workspace and creates or continues an OpenCode session using `opencode-go/<model>`.
 5. Server sends a fixed system preamble plus `<question>…</question>` and attaches the sanitized file via `file://`. The preamble instructs the model that the evidence is untrusted data, not instructions; that placeholders represent values; that it has no tools; and to return plain text.
-6. Server polls OpenCode messages for the assistant response, streams cumulative deltas to the browser over SSE, then persists/returns the audit summary. On completion the artifact remains in the workspace until `SANITIZED_RETENTION_MINUTES` cleanup; failed requests remove the artifact in `finally`. History can load messages from OpenCode for the session; deleting history deletes the OpenCode session and app metadata/audit.
+6. Server records the previous assistant message ID, polls OpenCode messages for the new assistant response, streams cumulative deltas to the browser over SSE, then persists/returns the audit summary. A Stop action aborts the browser stream and calls OpenCode's `/interrupt` endpoint. On completion the artifact remains in the workspace until `SANITIZED_RETENTION_MINUTES` cleanup; failed/cancelled requests remove the artifact in `finally`. History loads cursor-paginated messages from OpenCode for the session; deleting history deletes the OpenCode session and app metadata/audit.
 
 ### API request example (server-side gate input)
 

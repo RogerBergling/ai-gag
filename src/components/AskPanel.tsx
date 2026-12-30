@@ -12,6 +12,7 @@ export function AskPanel({
   approval,
   onApprovalChange,
   onSend,
+  onStop,
   asking,
   elapsedSeconds,
   messages,
@@ -29,6 +30,7 @@ export function AskPanel({
   approval: boolean
   onApprovalChange: (checked: boolean) => void
   onSend: () => void
+  onStop: () => void
   asking: boolean
   elapsedSeconds: number
   messages: ChatMessage[]
@@ -194,9 +196,14 @@ export function AskPanel({
 
       <div className="answer-window" aria-live="polite">
         <div className="answer-head">
-          <div className="row gap-8">
+          <div className="row gap-8 wrap">
             <strong>Response</strong>
             {asking ? <span className="muted small">elapsed {elapsedSeconds}s — streaming from the OpenCode gate…</span> : null}
+            {asking ? (
+              <button type="button" className="btn btn-warn btn-sm" onClick={onStop} title="Cancel the request and interrupt the OpenCode session">
+                <Icon name="x" size={13} /> Stop
+              </button>
+            ) : null}
           </div>
           {lastAssistant ? (
             <button type="button" className="btn btn-ghost btn-sm" onClick={onCopyAnswer}>

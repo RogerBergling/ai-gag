@@ -1,6 +1,58 @@
-import type { CustomRule, PiiPolicy, ScanPolicy, Severity } from './types.ts'
+import type { CustomRule, FindingDecision, PiiPolicy, ScanPolicy, SecretCategory, Severity } from './types.ts'
 
 export const HIGH_CONFIDENCE_THRESHOLD = 0.85
+
+/**
+ * Categories that are always treated as credentials/secrets for the send gate.
+ * High-confidence findings in these categories can never be bypassed by a
+ * client-supplied allowlist hash; they must be redacted.
+ */
+const CORE_SECRET_CATEGORIES: ReadonlySet<SecretCategory> = new Set([
+  'credential',
+  'token',
+  'key',
+  'cloud',
+  'database',
+  'cookie',
+])
+
+const ALLOWLISTABLE_PII_TYPES = new Set(['pii-email', 'pii-username', 'pii-ip', 'pii-hostname'])
+
+export interface FindingLike {
+  type: string
+  category: SecretCategory
+  severity: Severity
+  confidence: number
+}
+
+/**
+ * False-positive allowlisting is intended for heuristic/optional-PII/custom
+ * findings. Core secret rules cannot be allowlisted away for model egress:
+ * the server gate always requires them to be redacted.
+ */
+export function isAllowlistableFinding(finding: Pick<FindingLike, 'type' | 'category'>): boolean {
+  if (finding.category === 'custom' || finding.category === 'entropy') return true
+  return ALLOWLISTABLE_PII_TYPES.has(finding.type)
+}
+
+/**
+ * Send-gate blocking predicate. This intentionally does not depend on a single
+ * confidence cutoff: derived/encoded wrappers, cookies, OAuth codes and other
+ * core secrets block even when their confidence is below 85%.
+ */
+export function isBlockingFinding(finding: FindingLike): boolean {
+  if (CORE_SECRET_CATEGORIES.has(finding.category)) {
+    return finding.severity === 'critical' || finding.severity === 'high' || finding.confidence >= 0.8
+  }
+  if (finding.severity === 'critical') return true
+  return finding.confidence >= HIGH_CONFIDENCE_THRESHOLD
+}
+
+export function isResolvedForSend(finding: FindingLike, decision: FindingDecision): boolean {
+  if (decision === 'redact') return true
+  if (decision === 'false-positive' && isAllowlistableFinding(finding)) return true
+  return !isBlockingFinding(finding)
+}
 
 const FLAG_ORDER = ['d', 'g', 'i', 'm', 's', 'u'] as const
 

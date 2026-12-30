@@ -12,10 +12,16 @@ import { deleteSession, getConfig, getModels, getSessionDetail, getSessions, get
 import { DEMO_FILES } from './lib/demo/demoData.ts'
 import type { EffectiveOutput, LoadedFile, ManualEditState, PolicyUi, UploadSource } from './lib/appTypes.ts'
 import { loadProjects, newProject, saveProjects, type Project } from './lib/projectStore.ts'
-import { defaultPolicy, HIGH_CONFIDENCE_THRESHOLD } from './lib/security/policy.ts'
+import {
+  defaultPolicy,
+  isAllowlistableFinding,
+  isBlockingFinding,
+  isResolvedForSend,
+} from './lib/security/policy.ts'
 import { buildSideBySideDiff } from './lib/security/diff.ts'
 import type { AuditSummary, FindingDecision, ScanPolicy, ScanResult } from './lib/security/types.ts'
 import { redactedDownloadName } from './lib/security/filenames.ts'
+import { randomUUID } from './lib/security/random.ts'
 import { useScanWorker } from './hooks/useScanWorker.ts'
 import { copyText, downloadText } from './lib/download.ts'
 import { formatNumber } from './lib/format.ts'
@@ -123,6 +129,7 @@ export default function App() {
   const scanTokenRef = useRef(0)
   const redactionTokenRef = useRef(0)
   const demoLoadedRef = useRef(false)
+  const askAbortRef = useRef<AbortController | null>(null)
 
   const notify = useCallback((message: string) => {
     setToast(message)
@@ -269,7 +276,7 @@ export default function App() {
         return
       }
       const loaded: LoadedFile = {
-        uploadId: globalThis.crypto.randomUUID(),
+        uploadId: randomUUID(),
         fileName: input.fileName || 'evidence.txt',
         text: input.text,
         sizeBytes: new TextEncoder().encode(input.text).byteLength,
@@ -362,22 +369,40 @@ export default function App() {
   const handleDecide = useCallback(
     (ids: string[], decision: FindingDecision) => {
       if (ids.length === 0) return
+      const idSet = new Set(ids)
+      const selectedFindings =
+        scanState?.result.findings.filter((finding) => idSet.has(finding.id)) ?? []
+      let targetIds = ids
+      let allowlistItems: Array<{ ruleId: string; valueHash: string; label: string }> = []
+      if (decision === 'false-positive') {
+        const allowlistable = selectedFindings.filter((finding) => isAllowlistableFinding(finding))
+        const blocked = selectedFindings.length - allowlistable.length
+        if (allowlistable.length === 0) {
+          notify('Core secret rules cannot be allowlisted for model egress; redact this finding instead.')
+          return
+        }
+        if (blocked > 0) {
+          notify(`${blocked} core secret finding${blocked === 1 ? '' : 's'} cannot be allowlisted; redact ${blocked === 1 ? 'it' : 'them'} instead.`)
+        }
+        targetIds = allowlistable.map((finding) => finding.id)
+        allowlistItems = allowlistable.map((finding) => ({
+          ruleId: finding.ruleId,
+          valueHash: finding.valueHash,
+          label: finding.label,
+        }))
+      }
       setScanState((previous) => {
         if (!previous) return previous
         const nextDecisions = { ...previous.decisions }
-        for (const id of ids) nextDecisions[id] = decision
+        for (const id of targetIds) nextDecisions[id] = decision
         return { ...previous, decisions: nextDecisions }
       })
       setApproval(false)
-      if (decision === 'false-positive' && scanState) {
-        const idSet = new Set(ids)
-        const items = scanState.result.findings
-          .filter((finding) => idSet.has(finding.id))
-          .map((finding) => ({ ruleId: finding.ruleId, valueHash: finding.valueHash, label: finding.label }))
-        const nextProject = addAllowlistForFindings(items, activeProject)
+      if (decision === 'false-positive' && allowlistItems.length > 0) {
+        const nextProject = addAllowlistForFindings(allowlistItems, activeProject)
         if (nextProject !== activeProject) {
           persistProjectDirect(nextProject)
-          notify(`Added ${items.length} false positive${items.length === 1 ? '' : 's'} to the project allowlist (hashes only).`)
+          notify(`Added ${allowlistItems.length} false positive${allowlistItems.length === 1 ? '' : 's'} to the project allowlist (hashes only).`)
         }
       }
     },
@@ -482,7 +507,7 @@ export default function App() {
     if (!scanState) return 0
     return scanState.result.findings.filter(
       (finding) =>
-        finding.confidence >= HIGH_CONFIDENCE_THRESHOLD &&
+        isBlockingFinding(finding) &&
         (scanState.decisions[finding.id] ?? 'unreviewed') === 'unreviewed',
     ).length
   }, [scanState])
@@ -491,7 +516,7 @@ export default function App() {
     if (!scanState) return 0
     return scanState.result.findings.filter((finding) => {
       const decision = scanState.decisions[finding.id] ?? 'unreviewed'
-      return finding.confidence >= HIGH_CONFIDENCE_THRESHOLD && decision !== 'redact' && decision !== 'false-positive'
+      return !isResolvedForSend(finding, decision)
     }).length
   }, [scanState])
 
@@ -599,32 +624,34 @@ export default function App() {
   const handleManualFindingDecide = useCallback(
     (id: string, decision: FindingDecision) => {
       if (!manual?.rescan) return
+      const finding = manual.rescan.result.findings.find((item) => item.id === id)
+      if (decision === 'false-positive' && finding && !isAllowlistableFinding(finding)) {
+        notify('Core secret rules cannot be allowlisted for model egress; redact this finding instead.')
+        return
+      }
       const decisions = { ...manual.rescan.decisions, [id]: decision }
       updateManual((previous) =>
         previous && previous.rescan
           ? { ...previous, rescan: { ...previous.rescan, decisions } }
           : previous,
       )
-      if (decision === 'false-positive') {
-        const finding = manual.rescan.result.findings.find((item) => item.id === id)
-        if (finding) {
-          const nextProject = addAllowlistForFindings(
-            [{ ruleId: finding.ruleId, valueHash: finding.valueHash, label: finding.label }],
-            activeProject,
-          )
-          if (nextProject !== activeProject) persistProjectDirect(nextProject)
-        }
+      if (decision === 'false-positive' && finding) {
+        const nextProject = addAllowlistForFindings(
+          [{ ruleId: finding.ruleId, valueHash: finding.valueHash, label: finding.label }],
+          activeProject,
+        )
+        if (nextProject !== activeProject) persistProjectDirect(nextProject)
       }
       void recomputeManualRescan(decisions, manual.rescan.scanId)
     },
-    [activeProject, addAllowlistForFindings, manual?.rescan, persistProjectDirect, recomputeManualRescan, updateManual],
+    [activeProject, addAllowlistForFindings, manual?.rescan, notify, persistProjectDirect, recomputeManualRescan, updateManual],
   )
 
   const handleManualRedactHigh = useCallback(() => {
     if (!manual?.rescan) return
     const decisions = { ...manual.rescan.decisions }
     for (const finding of manual.rescan.result.findings) {
-      if (finding.confidence >= HIGH_CONFIDENCE_THRESHOLD) decisions[finding.id] = 'redact'
+      if (isBlockingFinding(finding)) decisions[finding.id] = 'redact'
     }
     updateManual((previous) =>
       previous && previous.rescan
@@ -654,8 +681,8 @@ export default function App() {
   if (!selectedModelInfo) blockers.push('Choose a model from the catalog.')
   if (!file || !scanState) blockers.push('Load an evidence file and wait for the local scan.')
   if (scanning) blockers.push('Wait for the local scan to finish.')
-  if (unreviewedHigh > 0) blockers.push(`Review ${unreviewedHigh} unreviewed high-confidence finding${unreviewedHigh === 1 ? '' : 's'}.`)
-  else if (highPending > 0) blockers.push('High-confidence findings cannot be kept raw; redact them or mark them false positive.')
+  if (unreviewedHigh > 0) blockers.push(`Review ${unreviewedHigh} unreviewed blocking finding${unreviewedHigh === 1 ? '' : 's'}.`)
+  else if (highPending > 0) blockers.push('Blocking high-confidence findings must be redacted; false-positive allowlists cannot bypass core secret rules.')
   if (redactionLoading && !effective) blockers.push('Building the sanitized preview and audit…')
   if (manual) {
     if (manual.dirty) blockers.push('Validate and re-scan your manual edit before sending.')
@@ -744,6 +771,8 @@ export default function App() {
     setApproval(false)
     setQuestion('')
     setChatMessages((previous) => [...previous, { role: 'user', content: userQuestion }, { role: 'assistant', content: '' }])
+    const controller = new AbortController()
+    askAbortRef.current = controller
     try {
       await streamAi(payload, (event) => {
         if (event.type === 'session') {
@@ -766,9 +795,12 @@ export default function App() {
           setActiveSessionId(event.appSessionId)
           void refreshSessions()
         }
-      })
+      }, controller.signal)
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'The AI request failed.'
+      const cancelled =
+        controller.signal.aborted ||
+        (error instanceof Error && /abort|cancel/i.test(error.name) || /cancel/i.test(error instanceof Error ? error.message : ''))
+      const message = cancelled ? 'Request cancelled by user.' : error instanceof Error ? error.message : 'The AI request failed.'
       setAnswerError(message)
       setQuestion(userQuestion)
       setChatMessages((previous) => {
@@ -778,6 +810,7 @@ export default function App() {
         return next
       })
     } finally {
+      if (askAbortRef.current === controller) askAbortRef.current = null
       setAsking(false)
       setAskingSince(null)
     }
@@ -795,6 +828,10 @@ export default function App() {
     scanState,
     selectedModel,
   ])
+
+  const handleStop = useCallback(() => {
+    askAbortRef.current?.abort()
+  }, [])
 
   const handleDownloadSanitized = useCallback(() => {
     if (!effective || !file) return
@@ -963,7 +1000,7 @@ export default function App() {
             <PreviewPanel
               fileName={file?.fileName ?? scanState.result.meta.fileName}
               locked={locked}
-              unreviewedHigh={unreviewedHigh}
+              unreviewedHigh={highPending}
               redactionLoading={redactionLoading}
               effective={effective}
               fallbackPreview={scanState.redaction?.preview ?? null}
@@ -1002,6 +1039,7 @@ export default function App() {
             approval={approval}
             onApprovalChange={setApproval}
             onSend={() => void handleSend()}
+            onStop={handleStop}
             asking={asking}
             elapsedSeconds={elapsedSeconds}
             messages={chatMessages}

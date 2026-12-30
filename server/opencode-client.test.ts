@@ -145,6 +145,103 @@ describe('OpenCode HTTP client', () => {
     expect(upstreamErrorDetail({ error: { message: 'x'.repeat(500) } }, 500).length).toBeLessThanOrEqual(240)
   })
 
+  it('does not return the previous assistant answer during a rapid follow-up polling race', async () => {
+    let messageCalls = 0
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      const path = new URL(String(url)).pathname
+      if (path === '/api/session/ses_race/message') {
+        messageCalls += 1
+        const oldMessage = {
+          id: 'msg_old',
+          type: 'assistant',
+          time: { created: 999, completed: 1000 },
+          content: [{ type: 'text', text: 'OLD ANSWER' }],
+        }
+        if (messageCalls === 1) {
+          return json({ data: [oldMessage], cursor: { previous: null, next: null } })
+        }
+        return json({
+          data: [
+            {
+              id: 'msg_new',
+              type: 'assistant',
+              time: { created: 1235, completed: 1300 },
+              content: [{ type: 'text', text: 'NEW ANSWER' }],
+            },
+            oldMessage,
+          ],
+          cursor: { previous: null, next: null },
+        })
+      }
+      return json({ data: [] })
+    }) as unknown as typeof fetch
+    const client = new OpenCodeClient({ ...BASE_CONFIG }, fetchImpl)
+    const result = await client.waitForAnswer({
+      sessionId: 'ses_race',
+      since: 1234,
+      excludeMessageIds: ['msg_old'],
+    })
+    expect(result.answer).toBe('NEW ANSWER')
+    expect(messageCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('tracks the latest assistant baseline, interrupts sessions and paginates history with cursors', async () => {
+    const calls: string[] = []
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      const parsed = new URL(String(url))
+      calls.push(`${parsed.pathname}${parsed.search}`)
+      if (
+        parsed.pathname === '/api/session/ses_page/message' &&
+        parsed.searchParams.get('cursor') === null &&
+        parsed.searchParams.get('order') === 'asc'
+      ) {
+        return json({
+          data: [
+            { id: 'u1', type: 'user', text: '<question>First question</question>' },
+            { id: 'a1', type: 'assistant', time: { created: 10, completed: 11 }, content: [{ type: 'text', text: 'First answer' }] },
+          ],
+          cursor: { previous: null, next: 'cur-1' },
+        })
+      }
+      if (parsed.pathname === '/api/session/ses_page/message' && parsed.searchParams.get('cursor') === 'cur-1') {
+        return json({
+          data: [
+            { id: 'u2', type: 'user', text: '<question>Second question</question>' },
+            { id: 'a2', type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'text', text: 'Second answer' }] },
+          ],
+          cursor: { previous: null, next: null },
+        })
+      }
+      if (parsed.pathname === '/api/session/ses_page/message' && parsed.searchParams.get('order') === 'desc') {
+        return json({
+          data: [
+            { id: 'm2', type: 'assistant' },
+            { id: 'a2', type: 'assistant' },
+          ],
+          cursor: { previous: null, next: null },
+        })
+      }
+      if (parsed.pathname === '/api/session/ses_page/interrupt') {
+        return json({ ok: true })
+      }
+      return json({ data: [] })
+    }) as unknown as typeof fetch
+    const client = new OpenCodeClient({ ...BASE_CONFIG }, fetchImpl)
+    const messages = await client.getMessages('ses_page')
+    expect(messages.map((message) => message.content)).toEqual([
+      'First question',
+      'First answer',
+      'Second question',
+      'Second answer',
+    ])
+    expect(calls.some((call) => call.includes('cursor=cur-1'))).toBe(true)
+
+    const baseline = await client.latestAssistantMessageId('ses_page')
+    expect(baseline).toBe('m2')
+    await client.interruptSession('ses_page')
+    expect(calls.some((call) => call.endsWith('/api/session/ses_page/interrupt'))).toBe(true)
+  })
+
   it('reports a 502 error when OpenCode is unreachable', async () => {
     const fetchImpl = vi.fn(async () => {
       throw new TypeError('fetch failed')

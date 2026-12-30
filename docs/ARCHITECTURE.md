@@ -72,7 +72,7 @@ OpenCode server (cwd /workspace, /etc/opencode/opencode.json denies all tools)
 
 - Finding IDs are deterministic FNV-1a hashes of `ruleId + target path/span + offsets`, with a collision suffix if needed. Repeat scans produce the same IDs.
 - Placeholders are `[REDACTED:<TYPE>_<n>]`, numbered per placeholder type in document order. A raw value map ensures every occurrence of the same value reuses the same placeholder; different values increment the counter.
-- Raw values never leave Worker memory in public findings. A salted SHA-256 value hash (`ruleId + "\n" + rawValue`) is returned for allowlisting. False-positive decisions add `{ruleId, valueHash, label, createdAt}` to the browser project allowlist and emit the hash in the approval payload. The server gate accepts a remaining high-confidence finding only if its computed hash matches.
+- Raw values never leave Worker memory in public findings. A salted SHA-256 value hash (`ruleId + "\n" + rawValue`) is returned for allowlisting. False-positive decisions add `{ruleId, valueHash, label, createdAt}` to the browser project allowlist and emit the hash in the approval payload, but **only for optional-PII, entropy and custom-rule findings**. Core secret categories (credential/token/key/cloud/database/cookie and card/SSN) are always blocking and non-allowlistable; the server gate ignores client hashes for them. See `isAllowlistableFinding` / `isBlockingFinding` in `policy.ts`.
 
 ### Manual edits
 
@@ -86,8 +86,8 @@ Editing the sanitized text marks the manual draft dirty and clears the effective
 | `app.ts` | HTTP routing, static SPA with CSP/security headers, SSE streaming, rate limiting, same-origin checks, metadata endpoints |
 | `gate.ts` | Approval/artifact validation, server-side re-scan, allowlist hash matching, audit sanitization/merge with server verification |
 | `workspace.ts` | Sanitized artifact writing under `/workspace/artifacts/<uuid>/<safeName>` (mode 0600/0700), path confinement, retention cleanup |
-| `store.ts` | SQLite schema: `sessions` + `audits`; metadata/audit only; follow-up audit rows; cascade delete |
-| `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, prompt with `file://` attachment, assistant message polling/streaming callbacks, history extraction (questions unwrapped from `<question>`), best-effort delete |
+| `store.ts` | SQLite schema: `sessions` + `audits`; metadata/audit only; follow-up audit rows; latest-audit subquery per session (no duplicate rows); cascade delete |
+| `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, latest-assistant baseline, prompt with `file://` attachment, assistant message polling with previous-message exclusion, session interrupt, cursor-paginated history extraction (questions unwrapped from `<question>`), best-effort delete |
 | `catalog.ts` | Live Go models/usage fetch + mapping, in-memory model cache, error redaction |
 | `demo.ts` | In-memory seeded history, demo catalog/usage, fake audit and simulated answer (streaming/JSON) with no OpenCode/external calls |
 | `main.ts` | Wires dependencies, starts server, cleanup timer, graceful shutdown |
@@ -117,7 +117,7 @@ data: {"type":"done","appSessionId":"...","answer":"final text","audit":{...},"d
 data: {"type":"error","code":"opencode_failed","message":"Safe error message"}
 ```
 
-For live mode, the app polls OpenCode's assistant message endpoint (`order=desc&limit=10`) until `time.completed`, emitting cumulative text changes. `res.close` aborts the wait. Gate errors happen before SSE headers and return a normal JSON 4xx/5xx response.
+For live mode, the app records the previous assistant message ID as a baseline, then polls OpenCode's assistant message endpoint (`order=desc&limit=10`) for a new message created at/after the prompt timestamp until `time.completed`, emitting cumulative text changes. `res.close` aborts the wait and calls OpenCode's session interrupt endpoint. Gate errors happen before SSE headers and return a normal JSON 4xx/5xx response.
 
 ## Demo mode
 

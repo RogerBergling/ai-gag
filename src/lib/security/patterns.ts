@@ -387,7 +387,7 @@ const TEXT_PATTERNS: TextPattern[] = [
 ]
 
 const SENSITIVE_KEY_WORDS =
-  /password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|auth|session|sid|cookie|jwt|private[_-]?key|credential|signature|sig|losenord|lösenord|card[_-]?number|credit[_-]?card|ssn|connection[_-]?string|access[_-]?key/i
+  /password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|auth|session|sid|cookie|jwt|private[_-]?key|credential|signature|sig|losenord|lösenord|card[_-]?number|credit[_-]?card|ssn|connection[_-]?string|access[_-]?key|account[_-]?key|sharedaccesskey|storage[_-]?key|subscription[_-]?key|client[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|functions[_-]?key/i
 
 const BENIGN_KEY_SUFFIX =
   /(?:_type|_count|_name|_url|_uri|_method|_header|_enabled|_expires(?:_in)?|_length|_limit|_ttl|_format|_policy|_pattern|_location)$/i
@@ -534,7 +534,10 @@ export function sensitiveKeyKind(key: string): {
   if (/client[_-]?secret|secret/.test(normalized)) {
     return { placeholderType: 'SECRET', type: 'secret-field', label: `Secret field "${key}"`, category: 'credential', severity: 'high', maskKind: 'generic' }
   }
-  if (/api[_-]?key|apikey|access[_-]?key/.test(normalized)) {
+  if (/account[_-]?key|sharedaccesskey|storage[_-]?key|subscription[_-]?key|functions[_-]?key/.test(normalized)) {
+    return { placeholderType: 'STORAGE_KEY', type: 'storage-key-field', label: `Storage/subscription key field "${key}"`, category: 'key', severity: 'high', maskKind: 'token' }
+  }
+  if (/api[_-]?key|apikey|access[_-]?key|client[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key/.test(normalized)) {
     return { placeholderType: 'API_KEY', type: 'api-key-field', label: `API key field "${key}"`, category: 'key', severity: 'high', maskKind: 'token' }
   }
   if (/session/.test(normalized) || /^sid$/.test(normalized)) {
@@ -560,9 +563,9 @@ export function isSensitiveKeyName(key: string): boolean {
   return SENSITIVE_KEY_WORDS.test(normalized)
 }
 
-function shouldSkipAssignedValue(key: string, value: string): boolean {
-  if (!value || value.length < 2) return true
-  if (/^(?:authorization|proxy-authorization|cookie|set-cookie)$/i.test(key)) return true
+function shouldSkipAssignedValue(key: string, value: string, quotedValue = false): boolean {
+  if (!value || value.length < 1) return true
+  if (!quotedValue && /^(?:authorization|proxy-authorization|cookie|set-cookie)$/i.test(key)) return true
   if (/^\[(?:REDACTED|MASKED):/.test(value) || isPlaceholder(value)) return true
   if (/^(?:true|false|null|undefined|none|nil|redacted|hidden|\*+|•+)$/i.test(value)) return true
   if (/^(?:process\.env|import\.meta\.env|\$\{?[A-Z0-9_]+\}?|env:)/i.test(value)) return true
@@ -572,7 +575,7 @@ function shouldSkipAssignedValue(key: string, value: string): boolean {
 
 function scanAssignments(ctx: ScanContext, text: string, depth: number): void {
   if (depth > 1) return
-  const regex = /(?<![A-Za-z0-9_])(?:"([^"\r\n]{1,100})"|'([^'\r\n]{1,100})'|([A-Za-z_][A-Za-z0-9_.-]{0,100}))\s*[:=]\s*(?:"([^"\r\n]{1,2000})"|'([^'\r\n]{1,2000})'|([^\s,;&"'<>}\]]{1,2000}))/gd
+  const regex = /(?<![A-Za-z0-9_])(?:"([^"\r\n]{1,100})"|'([^'\r\n]{1,100})'|([A-Za-z_][A-Za-z0-9_.-]{0,100}))[ \t]*[:=][ \t]*(?:"([^"\r\n]{1,2000})"|'([^'\r\n]{1,2000})'|([^\s,;&"'<>}\]]{1,2000}))/gd
   let match: RegExpExecArray | null
   while ((match = regex.exec(text)) !== null) {
     if (match[0].length === 0) {
@@ -592,7 +595,8 @@ function scanAssignments(ctx: ScanContext, text: string, depth: number): void {
     }
     if (!key || value === undefined) continue
     if (!isSensitiveKeyName(key)) continue
-    if (shouldSkipAssignedValue(key, value)) continue
+    const quotedValue = valueGroup === 4 || valueGroup === 5
+    if (shouldSkipAssignedValue(key, value, quotedValue)) continue
     const span = indicesFor(match, valueGroup)
     if (!span) continue
     const kind = sensitiveKeyKind(key)
@@ -710,11 +714,15 @@ export function isSensitiveHeaderName(name: string): boolean {
       'x-xsrf-token',
       'x-amz-security-token',
       'ocp-apim-subscription-key',
+      'x-functions-key',
+      'x-goog-api-key',
+      'x-subscription-key',
+      'x-api-token',
     ].includes(lower)
   ) {
     return true
   }
-  return /(?:^|[-_])(?:auth|authorization|token|api[-_]?key|secret|session|cookie|credential)(?:$|[-_])/i.test(lower)
+  return /(?:^|[-_])(?:auth|authorization|token|api[-_]?key|secret|session|cookie|credential|subscription[-_]?key|functions[-_]?key)(?:$|[-_])/i.test(lower)
 }
 
 function scanQueryParameters(ctx: ScanContext, text: string): void {
@@ -747,8 +755,8 @@ function scanQueryParameters(ctx: ScanContext, text: string): void {
       type: kind.type,
       category: kind.category,
       label: `Sensitive query parameter "${decodedName}"`,
-      severity: lower === 'code' ? 'medium' : 'high',
-      confidence: lower === 'code' ? 0.8 : 0.93,
+      severity: 'high',
+      confidence: 0.93,
       priority: 95,
       placeholderType: lower.startsWith('x-amz-') && lower.includes('token') ? 'SESSION' : kind.placeholderType,
       hint: 'Query parameters leak through logs, browser history and referrers.',
@@ -793,12 +801,14 @@ function decodePercentWithMap(text: string): { decoded: string; starts: number[]
   return { decoded, starts, ends }
 }
 
-function scanPercentEncoded(ctx: ScanContext, text: string): void {
-  if (!/%[0-9A-Fa-f]{2}/.test(text)) return
+function scanPercentEncoded(ctx: ScanContext, text: string, depth = 0): void {
+  if (depth >= 2 || !/%[0-9A-Fa-f]{2}/.test(text)) return
+  if (text.length > 2_000_000) return
   const { decoded, starts, ends } = decodePercentWithMap(text)
   if (decoded === text) return
   const nested: ScanContext = { findings: [], policy: ctx.policy, seq: 0 }
   scanBasePatterns(nested, decoded)
+  scanPercentEncoded(nested, decoded, depth + 1)
   for (const inner of nested.findings) {
     if (inner.end > ends.length || inner.start >= starts.length) continue
     const rawStart = starts[inner.start]
@@ -811,7 +821,7 @@ function scanPercentEncoded(ctx: ScanContext, text: string): void {
       ...inner,
       type: inner.type,
       label: `${inner.label} (URL-encoded)`,
-      confidence: Math.min(0.99, inner.confidence * 0.95),
+      confidence: Math.min(0.99, inner.confidence),
       priority: Math.max(10, inner.priority - 10),
       rawValue: rawSlice,
       start: rawStart,
@@ -862,7 +872,7 @@ function scanBase64Blobs(ctx: ScanContext, text: string, depth: number): void {
       type: best.type,
       label: `${best.label} (base64-encoded)`,
       severity: best.severity,
-      confidence: Math.max(0.8, Math.min(0.99, best.confidence * 0.95)),
+      confidence: Math.min(0.99, best.confidence),
       priority: 85,
       placeholderType: best.placeholderType,
       hint: best.hint,
@@ -1139,9 +1149,104 @@ function scanCustomRules(ctx: ScanContext, text: string, depth: number): string[
   return warnings
 }
 
+function scanEscapedAssignments(ctx: ScanContext, text: string): void {
+  if (!text.includes('\\"')) return
+  const regex = /\\"([^"\\\r\n]{1,100})\\"[ \t]*:[ \t]*\\"((?:[^"\\\r\n]|\\.){1,1000}?)\\"/gd
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(text)) !== null) {
+    const key = match[1] ?? ''
+    const value = match[2] ?? ''
+    if (!isSensitiveKeyName(key)) continue
+    if (!value || /^\[(?:REDACTED|MASKED):/.test(value) || isPlaceholder(value)) continue
+    if (/^(?:true|false|null|undefined|none|nil|redacted|hidden)$/i.test(value)) continue
+    if (/^(?:process\.env|import\.meta\.env|\$\{?[A-Z0-9_]+\}?|env:)/i.test(value)) continue
+    const span = indicesFor(match, 2)
+    if (!span) continue
+    const kind = sensitiveKeyKind(key)
+    pushFinding(ctx, {
+      ruleId: `escaped-field:${key.toLowerCase()}`,
+      type: kind.type,
+      category: kind.category,
+      label: `${kind.label} (escaped JSON)`,
+      severity: kind.severity,
+      confidence: 0.88,
+      priority: 80,
+      placeholderType: kind.placeholderType,
+      hint: 'Escaped JSON log fields with sensitive names usually hold credentials.',
+      rawValue: value,
+      start: span[0],
+      end: span[1],
+      maskKind: kind.maskKind,
+      source: 'builtin',
+    })
+  }
+}
+
+function scanYamlBlockScalars(ctx: ScanContext, text: string): void {
+  if (!/[|>]/.test(text)) return
+  const header = /(^|\n)([ \t]*)([A-Za-z_][A-Za-z0-9_.-]{0,100})[ \t]*:[ \t]*[|>][+-]?[ \t]*(?=\r?\n)/gd
+  let match: RegExpExecArray | null
+  while ((match = header.exec(text)) !== null) {
+    const key = match[3] ?? ''
+    if (!isSensitiveKeyName(key)) continue
+    let pos = match.index + match[0].length
+    if (text[pos] === '\r') pos += 1
+    if (text[pos] === '\n') pos += 1
+    let cursor = pos
+    let firstContentStart: number | null = null
+    let lastContentEnd = pos
+    let lastLineEnd = pos
+    while (cursor < text.length) {
+      let lineEnd = text.indexOf('\n', cursor)
+      const hasNewline = lineEnd !== -1
+      if (!hasNewline) lineEnd = text.length
+      let contentEnd = lineEnd
+      if (contentEnd > cursor && text[contentEnd - 1] === '\r') contentEnd -= 1
+      const line = text.slice(cursor, contentEnd)
+      if (line.trim() === '') {
+        cursor = hasNewline ? lineEnd + 1 : text.length
+        lastLineEnd = cursor
+        continue
+      }
+      if (!/^[ \t]/.test(line)) break
+      if (firstContentStart === null) {
+        let leading = 0
+        while (leading < line.length && (line[leading] === ' ' || line[leading] === '\t')) leading += 1
+        firstContentStart = cursor + leading
+      }
+      lastContentEnd = contentEnd
+      lastLineEnd = hasNewline ? lineEnd + 1 : lineEnd
+      cursor = hasNewline ? lineEnd + 1 : text.length
+    }
+    header.lastIndex = Math.max(header.lastIndex, lastLineEnd)
+    if (firstContentStart === null || lastContentEnd <= firstContentStart) continue
+    const rawValue = text.slice(firstContentStart, lastContentEnd)
+    if (!rawValue.trim() || isPlaceholder(rawValue)) continue
+    const kind = sensitiveKeyKind(key)
+    pushFinding(ctx, {
+      ruleId: `yaml-block:${key.toLowerCase()}`,
+      type: kind.type,
+      category: kind.category,
+      label: `${kind.label} (block scalar)`,
+      severity: kind.severity,
+      confidence: 0.88,
+      priority: 80,
+      placeholderType: kind.placeholderType,
+      hint: 'Multiline YAML block scalars with sensitive names can contain secrets across lines.',
+      rawValue,
+      start: firstContentStart,
+      end: lastContentEnd,
+      maskKind: 'generic',
+      source: 'builtin',
+    })
+  }
+}
+
 function scanBasePatterns(ctx: ScanContext, text: string): void {
   scanTextPatterns(ctx, text)
   scanAssignments(ctx, text, 0)
+  scanEscapedAssignments(ctx, text)
+  scanYamlBlockScalars(ctx, text)
   scanQueryParameters(ctx, text)
   scanHeaderValuePatterns(ctx, text)
 }

@@ -1,6 +1,7 @@
 import type { AllowlistEntry, CustomRule } from './security/types.ts'
 import { parseCustomRules } from './security/patterns.ts'
 import { sanitizePlaceholderType } from './security/policy.ts'
+import { randomUUID } from './security/random.ts'
 
 export interface Project {
   id: string
@@ -19,7 +20,7 @@ const STORAGE_KEY = 'ai-gag.projects.v1'
 
 export function newProject(name: string): Project {
   return {
-    id: `proj-${globalThis.crypto.randomUUID().slice(0, 8)}`,
+    id: `proj-${randomUUID().slice(0, 8)}`,
     name: name.trim().slice(0, 60) || 'Untitled project',
     createdAt: new Date().toISOString(),
     customRules: [],

@@ -208,3 +208,50 @@ jobs:
 
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST http://127.0.0.1:8080/)
           test "$status" = "405"
+
+      - name: Smoke test compose stack (app + OpenCode gateway)
+        run: |
+          set -euo pipefail
+          cat > .env <<'EOF'
+          AI_GAG_IMAGE=ai-gag:ci
+          AI_GAG_OPENCODE_IMAGE=ai-gag-opencode:ci
+          DEMO_MODE=true
+          AI_ENABLED=false
+          OPENCODE_PASSWORD=ci-opencode-password
+          OPENCODE_API_KEY=
+          MAX_UPLOAD_MB=20
+          AI_GAG_BIND=127.0.0.1
+          AI_GAG_PORT=18080
+          EOF
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ]; then
+              docker compose --env-file .env logs || true
+            fi
+            docker compose --env-file .env down -v --remove-orphans >/dev/null 2>&1 || true
+            rm -f .env
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          docker compose --env-file .env up -d --no-build
+          for attempt in $(seq 1 45); do
+            if curl --fail --silent http://127.0.0.1:18080/healthz | grep -q '^ok$'; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl --fail --silent http://127.0.0.1:18080/healthz | grep -q '^ok$'
+          curl --fail --silent http://127.0.0.1:18080/api/config | grep -q '"demoMode":true'
+          test "$(docker exec ai-gag-opencode id -u)" = "1000"
+          docker exec ai-gag-opencode test -f /etc/opencode/opencode.json
+          docker exec ai-gag-opencode grep -q '"effect": "deny"' /etc/opencode/opencode.json
+          for attempt in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' ai-gag-opencode)" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(docker inspect --format '{{.State.Health.Status}}' ai-gag-opencode)" = "healthy"

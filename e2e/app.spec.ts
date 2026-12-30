@@ -24,7 +24,7 @@ test('demo auto-loads synthetic evidence without external network calls or raw s
   await expect(page.getByRole('heading', { name: 'ai-gag' })).toBeVisible()
   await expect(page.getByText('DEMO MODE · simulated')).toBeVisible()
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
-  await expect(page.locator('.summary-strip')).toContainText('35')
+  await expect(page.locator('.summary-strip')).toContainText('36')
   await expect(page.locator('.locked-preview')).toBeVisible()
   await expect(page.getByRole('button', { name: /Download sanitized/ })).toBeDisabled()
   await expect(page.locator('.diff-table')).toHaveCount(0)
@@ -74,6 +74,9 @@ test('review popup, bulk redaction, audit summary, exact sanitized preview and d
   await expect(dialog).toBeVisible()
   await expect(dialog.getByText('Masked preview')).toBeVisible()
   await expect(dialog.getByRole('button', { name: /^Redact/ }).first()).toBeVisible()
+  // Core secret rules cannot be kept raw or allowlisted away.
+  await expect(dialog.getByRole('button', { name: /False positive/ })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: /Keep/ })).toBeDisabled()
   await dialog.getByRole('button', { name: /^Redact/ }).first().click()
   await expect(page.locator('.summary-strip')).toContainText('1')
   await dialog.getByRole('button', { name: /Close review|Continue to full list/ }).first().click()
@@ -135,12 +138,11 @@ test('custom regex rule, false-positive allowlist, model selection and demo chat
   await expect(page.locator('.category-chips')).toContainText('Custom')
   await expect(page.locator('.findings-table')).toContainText('[REDACTED:HOOK_HOST_')
 
-  // Mark an email finding as a false positive; a salted hash is allowlisted locally.
-  await page.getByRole('button', { name: /Review one by one/ }).click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByRole('button', { name: /False positive/ }).first().click()
-  await dialog.getByRole('button', { name: /Close review|Continue to full list/ }).first().click()
-  await expect(page.locator('.summary-strip')).toContainText('1')
+  // Mark the custom-rule finding as a false positive; a salted hash is allowlisted locally.
+  const customRow = page.locator('.findings-table tbody tr').filter({ hasText: '[REDACTED:HOOK_HOST_' })
+  await expect(customRow).toBeVisible()
+  await customRow.getByRole('button', { name: 'False positive' }).click()
+  await expect(customRow).toContainText('False positive')
   await page.locator('details.collapsible', { hasText: 'Allowlist' }).locator('summary').click()
   await expect(page.locator('.allowlist li')).toHaveCount(1)
   const allowlistText = await page.locator('.allowlist').innerText()

@@ -1,6 +1,6 @@
 import { analyzeDocument, ScanFailure } from '../src/lib/security/engine.ts'
 import { safeEvidenceFileName } from '../src/lib/security/filenames.ts'
-import { validateCustomPattern } from '../src/lib/security/policy.ts'
+import { isAllowlistableFinding, isBlockingFinding, validateCustomPattern } from '../src/lib/security/policy.ts'
 import { sha256Hex } from '../src/lib/security/sha256.ts'
 import type {
   AuditSummary,
@@ -296,12 +296,15 @@ export async function verifyApprovedPayload(
   let allowlistedFindings = 0
   const violating: Array<{ type: string; severity: Severity }> = []
   for (const finding of analysis.result.findings) {
-    if (allowSet.has(finding.valueHash)) {
+    // Client-supplied allowlist hashes are honored only for optional-PII,
+    // entropy and custom findings. Core secret rules always require redaction.
+    const allowlisted = allowSet.has(finding.valueHash) && isAllowlistableFinding(finding)
+    if (allowlisted) {
       allowlistedFindings += 1
       continue
     }
     remainingByType[finding.type] = (remainingByType[finding.type] ?? 0) + 1
-    if (finding.confidence >= 0.85) violating.push({ type: finding.type, severity: finding.severity })
+    if (isBlockingFinding(finding)) violating.push({ type: finding.type, severity: finding.severity })
   }
   if (violating.length > 0) {
     const typeCounts: Record<string, number> = {}
@@ -309,7 +312,7 @@ export async function verifyApprovedPayload(
     throw new HttpError(
       422,
       'unsanitized_artifact',
-      `The sanitized artifact still contains ${violating.length} high-confidence finding${violating.length === 1 ? '' : 's'} that ${violating.length === 1 ? 'is' : 'are'} not allowlisted. Redact them or mark them as false positives before sending.`,
+      `The sanitized artifact still contains ${violating.length} blocking high-confidence finding${violating.length === 1 ? '' : 's'} that cannot be allowlisted. Redact them before sending.`,
       { counts: typeCounts },
     )
   }

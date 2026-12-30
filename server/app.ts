@@ -303,6 +303,7 @@ async function runLiveRequest(
   const { config, store, workspace, opencode } = deps
   const artifact = await workspace.writeArtifact(verified.approvalId, verified.fileName, verified.content)
   let completed = false
+  let activeOpencodeSessionId: string | null = null
   try {
     let appSessionId: string
     let opencodeSessionId: string
@@ -361,6 +362,7 @@ async function runLiveRequest(
       })
     }
 
+    activeOpencodeSessionId = opencodeSessionId
     emit({
       type: 'session',
       appSessionId,
@@ -369,6 +371,13 @@ async function runLiveRequest(
       demo: false,
     })
 
+    const excludeMessageIds: string[] = []
+    try {
+      const previousAssistant = await opencode.latestAssistantMessageId(opencodeSessionId)
+      if (previousAssistant) excludeMessageIds.push(previousAssistant)
+    } catch {
+      // A baseline lookup failure falls back to the strict timestamp check.
+    }
     const promptText = `${SYSTEM_PREAMBLE}\n\n<question>${verified.question}</question>`
     const promptResult = await opencode.prompt({
       sessionId: opencodeSessionId,
@@ -380,6 +389,7 @@ async function runLiveRequest(
     const answer = await opencode.waitForAnswer({
       sessionId: opencodeSessionId,
       since: promptResult.created,
+      excludeMessageIds,
       ...(signal ? { signal } : {}),
       onUpdate: (text) => emit({ type: 'delta', text }),
     })
@@ -394,6 +404,11 @@ async function runLiveRequest(
       audit: verified.audit,
       demo: false,
     }
+  } catch (error) {
+    if (signal?.aborted && activeOpencodeSessionId) {
+      await opencode.interruptSession(activeOpencodeSessionId).catch(() => undefined)
+    }
+    throw error
   } finally {
     if (!completed) {
       await workspace.removeApproval(verified.approvalId).catch(() => undefined)

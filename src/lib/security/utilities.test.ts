@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { safeBaseName, safeEvidenceFileName, redactedDownloadName } from './filenames.ts'
-import { sha256Hex, hashFindingValue } from './sha256.ts'
+import { sha256Hex, hashFindingValue, sha256BytesFallback, bytesToHex } from './sha256.ts'
+import { randomUUID } from './random.ts'
 import { buildSideBySideDiff } from './diff.ts'
 import { WorkspaceManager } from '../../../server/workspace.ts'
 import { HttpError } from '../../../server/errors.ts'
@@ -19,6 +20,25 @@ describe('security utilities', () => {
     expect(first).toBe(second)
     expect(first).not.toBe(differentRule)
     expect(first).toMatch(/^[a-f0-9]{64}$/)
+  })
+
+  it('works in insecure contexts without crypto.subtle or crypto.randomUUID', async () => {
+    expect(bytesToHex(sha256BytesFallback(new TextEncoder().encode('abc')))).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    )
+    const originalCrypto = globalThis.crypto
+    try {
+      vi.stubGlobal('crypto', {
+        getRandomValues: (bytes: Uint8Array) => originalCrypto.getRandomValues(bytes),
+      })
+      expect(await sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+      const id = randomUUID()
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+      expect(randomUUID()).not.toBe(id)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.stubGlobal('crypto', originalCrypto)
+    }
   })
 
   it('sanitizes filenames against traversal and control characters', () => {

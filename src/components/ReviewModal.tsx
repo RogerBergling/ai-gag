@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FindingDecision, PublicFinding, ScanResult } from '../lib/security/types.ts'
-import { HIGH_CONFIDENCE_THRESHOLD, severityRank } from '../lib/security/policy.ts'
+import { isAllowlistableFinding, isBlockingFinding, severityRank } from '../lib/security/policy.ts'
 import { categoryLabel, formatNumber, severityLabel } from '../lib/format.ts'
 import { Badge } from './ui.tsx'
 import { Icon } from './Icon.tsx'
@@ -43,36 +43,40 @@ export function ReviewModal({
   )
   const queue = useMemo(() => unreviewed.filter((finding) => !skipped.has(finding.id)), [unreviewed, skipped])
   const current = queue[0] ?? null
-  const currentHigh = current ? current.confidence >= HIGH_CONFIDENCE_THRESHOLD : false
-  const unreviewedHigh = unreviewed.filter((finding) => finding.confidence >= HIGH_CONFIDENCE_THRESHOLD)
+  const currentHigh = current ? isBlockingFinding(current) : false
+  const currentAllowlistable = current ? isAllowlistableFinding(current) : false
+  const unreviewedHigh = unreviewed.filter((finding) => isBlockingFinding(finding))
   const total = findings.length
   const reviewed = total - unreviewed.length
 
   useEffect(() => {
-    if (!open || !current) return
+    if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         handleClose()
-      } else if (event.key.toLowerCase() === 'r' && current) {
+        return
+      }
+      if (!current) return
+      if (event.key.toLowerCase() === 'r') {
         event.preventDefault()
         onDecide([current.id], 'redact')
-      } else if (event.key.toLowerCase() === 'f' && current) {
+      } else if (event.key.toLowerCase() === 'f' && currentAllowlistable) {
         event.preventDefault()
         onDecide([current.id], 'false-positive')
-      } else if (event.key.toLowerCase() === 'k' && current && !currentHigh) {
+      } else if (event.key.toLowerCase() === 'k' && !currentHigh) {
         event.preventDefault()
         onDecide([current.id], 'keep')
-      } else if (event.key.toLowerCase() === 's' && current) {
+      } else if (event.key.toLowerCase() === 's') {
         event.preventDefault()
         setSkipped((previous) => new Set(previous).add(current.id))
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, current, currentHigh, handleClose, onDecide])
+  }, [open, current, currentHigh, currentAllowlistable, handleClose, onDecide])
 
   useEffect(() => {
     if (open) dialogRef.current?.focus()
@@ -96,8 +100,8 @@ export function ReviewModal({
               <Icon name="shield" size={18} /> Review findings
             </h2>
             <p className="muted small">
-              {reviewed} of {total} reviewed · {unreviewedHigh.length} high-confidence unreviewed
-              {unreviewedHigh.length > 0 ? ' · sending is blocked until these are redacted or marked false positive' : ''}
+              {reviewed} of {total} reviewed · {unreviewedHigh.length} blocking high-confidence unreviewed
+              {unreviewedHigh.length > 0 ? ' · sending is blocked until these are redacted' : ''}
             </p>
           </div>
           <button type="button" className="icon-btn" onClick={handleClose} aria-label="Close review" title="Close (Esc)">
@@ -167,7 +171,7 @@ export function ReviewModal({
                   type="button"
                   className="btn btn-warn btn-lg"
                   disabled={currentHigh}
-                  title={currentHigh ? 'High-confidence secrets cannot be kept raw. Use False positive if it is not a secret.' : 'Keep this value in the sanitized payload'}
+                  title={currentHigh ? 'Blocking high-confidence findings cannot be kept raw. Redact or mark false positive when allowlistable.' : 'Keep this value in the sanitized payload'}
                   onClick={() => onDecide([current.id], 'keep')}
                 >
                   Keep <kbd>K</kbd>
@@ -175,7 +179,12 @@ export function ReviewModal({
                 <button
                   type="button"
                   className="btn btn-info btn-lg"
-                  title="Keep the value, add a salted hash to the project allowlist and allow it past the server gate"
+                  disabled={!currentAllowlistable}
+                  title={
+                    currentAllowlistable
+                      ? 'Keep the value, add a salted hash to the project allowlist and allow it past the server gate'
+                      : 'Core secret rules cannot be allowlisted for model egress; redact this finding.'
+                  }
                   onClick={() => onDecide([current.id], 'false-positive')}
                 >
                   False positive <kbd>F</kbd>

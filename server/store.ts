@@ -201,9 +201,9 @@ export class MetadataStore {
     const row = this.db
       .prepare(
         `SELECT s.id, s.title, s.project, s.model, s.file_name, s.artifact_sha256, s.opencode_session_id, s.demo,
-                s.created_at, s.updated_at, a.audit_json
+                s.created_at, s.updated_at,
+                (SELECT a.audit_json FROM audits a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS audit_json
          FROM sessions s
-         LEFT JOIN audits a ON a.session_id = s.id
          WHERE s.id = ?`,
       )
       .get(id) as SessionRow | undefined
@@ -214,9 +214,9 @@ export class MetadataStore {
     const rows = this.db
       .prepare(
         `SELECT s.id, s.title, s.project, s.model, s.file_name, s.artifact_sha256, s.opencode_session_id, s.demo,
-                s.created_at, s.updated_at, a.audit_json
+                s.created_at, s.updated_at,
+                (SELECT a.audit_json FROM audits a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS audit_json
          FROM sessions s
-         LEFT JOIN audits a ON a.session_id = s.id
          ORDER BY s.created_at DESC
          LIMIT ?`,
       )

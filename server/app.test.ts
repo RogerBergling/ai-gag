@@ -80,10 +80,12 @@ async function makeHarness(options: { demo?: boolean; env?: Record<string, strin
     switchModel: async (sessionId, model) => {
       sessionCalls.push({ switchModel: true, sessionId, model })
     },
+    latestAssistantMessageId: async () => null,
     prompt: async (input) => {
       promptCalls.push({ ...input })
       return { id: 'msg_test', created: 1000 }
     },
+    interruptSession: async () => undefined,
     waitForAnswer: async ({ onUpdate }) => {
       onUpdate?.('The sanitized artifact contains typed placeholders only.')
       onUpdate?.('The sanitized artifact contains typed placeholders only. Final.')
@@ -375,6 +377,33 @@ describe('server-side send gate and live OpenCode flow', () => {
     expect(await fs.readdir(artifactsRoot)).toHaveLength(0)
   })
 
+  it('rejects a client-computed allowlist hash for a core secret rule (server gate bypass regression)', async () => {
+    const harness = await makeHarness()
+    const rawLog = buildDemoLog()
+    const rawAnalysis = await analyzeDocument(rawLog, { fileName: 'gateway.demo.log', policy: defaultPolicy() })
+    const jwt = rawAnalysis.result.findings.find((finding) => finding.type === 'jwt')!
+    const redaction = await redactDocument(rawAnalysis, {})
+    const sha = (await import('node:crypto')).createHash('sha256').update(rawLog).digest('hex')
+    const body = {
+      ...(await buildApprovedBody(rawLog, 'gateway.demo.log')).body,
+      content: rawLog,
+      sha256: sha,
+      originalSha256: redaction.audit.originalSha256,
+      audit: {
+        ...redaction.audit,
+        sanitizedSha256: sha,
+        counts: { ...redaction.audit.counts, unreviewedHighConfidence: 0 },
+      },
+      // A modified client knows the raw value and can compute the salted hash.
+      allowlistHashes: [jwt.valueHash],
+    }
+    const result = await jsonRequest(harness.base, '/api/ai/ask', postJson(body))
+    expect(result.response.status).toBe(422)
+    expect(result.body.code).toBe('unsanitized_artifact')
+    expect(result.text).not.toContain(DEMO_JWT)
+    expect(harness.promptCalls).toHaveLength(0)
+  })
+
   it('blocks high-confidence kept secrets, but allows explicitly allowlisted false positives', async () => {
     const harness = await makeHarness()
     const log = buildDemoLog()
@@ -508,15 +537,31 @@ describe('server-side send gate and live OpenCode flow', () => {
 })
 
 describe('history and deletion', () => {
-  it('lists metadata only and deletes both app metadata and the OpenCode session', async () => {
+  it('lists metadata only, keeps one row on follow-ups and deletes both app metadata and the OpenCode session', async () => {
     const harness = await makeHarness()
     const approved = await buildApprovedBody('password=supersecretvalue\n', 'notes.log')
     const sent = await jsonRequest(harness.base, '/api/ai/ask', postJson(approved.body))
     expect(sent.response.status).toBe(200)
     const sessionId = sent.body.appSessionId as string
+
+    const followupApproved = await buildApprovedBody('token=followup-secret-value\n', 'followup.log')
+    const followup = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({ ...followupApproved.body, sessionId }),
+    )
+    expect(followup.response.status).toBe(200)
+    expect(followup.body.appSessionId).toBe(sessionId)
+    expect(harness.promptCalls).toHaveLength(2)
+
     const sessions = await jsonRequest(harness.base, '/api/sessions')
+    expect(sessions.body.sessions).toHaveLength(1)
     expect(sessions.body.sessions[0].id).toBe(sessionId)
+    expect(sessions.body.sessions[0].fileName).toBe('followup.log')
+    expect(sessions.body.sessions[0].audit.sanitizedSha256).toBe(followupApproved.body.sha256)
     expect(JSON.stringify(sessions.body)).not.toContain('supersecretvalue')
+    expect(JSON.stringify(sessions.body)).not.toContain('followup-secret-value')
+
     const deleted = await jsonRequest(harness.base, `/api/sessions/${sessionId}`, { method: 'DELETE' })
     expect(deleted.response.status).toBe(200)
     expect(harness.deletedSessions).toContain('ses_test_123')

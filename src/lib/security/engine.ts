@@ -29,8 +29,9 @@ import {
   sensitiveKeyKind,
   maskValue,
 } from './patterns.ts'
-import { HIGH_CONFIDENCE_THRESHOLD, severityRank } from './policy.ts'
+import { isAllowlistableFinding, isBlockingFinding, isResolvedForSend, severityRank } from './policy.ts'
 import { hashFindingValue, sha256Hex } from './sha256.ts'
+import { randomUUID } from './random.ts'
 import { buildSideBySideDiff } from './diff.ts'
 
 const MAX_FINDINGS = 5000
@@ -322,8 +323,8 @@ function structuredFinding(
       type: 'cookie',
       label: sensitive ? `Session cookie "${name}"` : `Cookie "${name}"`,
       category: 'cookie',
-      severity: sensitive ? 'high' : 'medium',
-      confidence: sensitive ? 0.92 : 0.8,
+      severity: 'high',
+      confidence: sensitive ? 0.95 : 0.9,
       priority: 88,
       placeholderType: 'COOKIE',
       hint: 'Cookie values are authentication material. Remove them before sharing.',
@@ -371,7 +372,7 @@ function addStructuredCandidate(
 ): void {
   if (typeof value !== 'string' && typeof value !== 'number') return
   const rawValue = String(value)
-  if (!rawValue || rawValue.length < 2 || isPlaceholder(rawValue)) return
+  if (!rawValue || isPlaceholder(rawValue)) return
   if (/^(?:true|false|null|undefined)$/i.test(rawValue)) return
   const raw: RawFinding = {
     ...meta,
@@ -392,7 +393,7 @@ function addSensitiveJsonField(
 ): void {
   if (!isSensitiveKeyName(key)) return
   const rawValue = String(value)
-  if (!rawValue || rawValue.length < 2 || isPlaceholder(rawValue)) return
+  if (!rawValue || isPlaceholder(rawValue)) return
   if (/^(?:true|false|null|undefined)$/i.test(rawValue)) return
   if (/^\d{1,2}$/.test(rawValue) && !/password|passwd|pwd|ssn|pin/i.test(key)) return
   const kind = sensitiveKeyKind(key)
@@ -573,7 +574,14 @@ function finalizeFindings(
     })),
   ).then((hashed) => {
     const allow = new Set(policy.allowlist.map((entry) => `${entry.ruleId}\u0000${entry.valueHash}`))
-    const allowed = hashed.filter(({ candidate, valueHash }) => !allow.has(`${candidate.raw.ruleId}\u0000${valueHash}`))
+    const allowed = hashed.filter(({ candidate, valueHash }) => {
+      const key = `${candidate.raw.ruleId}\u0000${valueHash}`
+      if (!allow.has(key)) return true
+      // Core secret rules can never be allowlisted away; keep them visible so
+      // the user redacts them before egress. Allowlists only suppress optional
+      // PII / heuristic / custom findings.
+      return !isAllowlistableFinding({ type: candidate.raw.type, category: candidate.raw.category })
+    })
     const placeholderByValue = new Map<string, string>()
     const typeCounters = new Map<string, number>()
     const usedIds = new Set<string>()
@@ -691,7 +699,7 @@ export async function analyzeDocument(rawText: string, options: AnalyzeOptions):
   const detected = detectFormat(rawText, options.fileName, options.formatHint)
   if (detected.warning) warnings.push(detected.warning)
   const format = detected.format
-  const scanId = globalThis.crypto.randomUUID()
+  const scanId = randomUUID()
   const lineStarts = format === 'text' ? computeLineStarts(rawText) : null
   const ctx: ScanContext = {
     root: detected.root,
@@ -967,15 +975,15 @@ export async function redactDocument(
     } else if (decision === 'false-positive') {
       counts.falsePositive += 1
       existing.falsePositive += 1
-      allowlistHashes.add(finding.valueHash)
+      if (isAllowlistableFinding(finding)) allowlistHashes.add(finding.valueHash)
     } else {
       counts.unreviewed += 1
       existing.unreviewed += 1
-      if (finding.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
+      if (isBlockingFinding(finding)) {
         counts.unreviewedHighConfidence += 1
       }
     }
-    if (finding.confidence >= HIGH_CONFIDENCE_THRESHOLD && decision !== 'redact' && decision !== 'false-positive') {
+    if (!isResolvedForSend(finding, decision)) {
       remainingHighConfidence += 1
     }
     byTypeMap.set(finding.type, existing)

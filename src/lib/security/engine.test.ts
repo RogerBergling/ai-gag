@@ -18,7 +18,7 @@ import {
   buildDemoLog,
 } from '../demo/demoData.ts'
 import { analyzeDocument, redactDocument } from './engine.ts'
-import { defaultPolicy, validateCustomPattern } from './policy.ts'
+import { defaultPolicy, isAllowlistableFinding, isBlockingFinding, validateCustomPattern } from './policy.ts'
 import type { FindingDecision, ScanPolicy } from './types.ts'
 
 async function scan(text: string, fileName: string, policy: ScanPolicy = defaultPolicy()) {
@@ -340,5 +340,132 @@ describe('edge cases', () => {
     // A second scan of the sanitized log finds no remaining high-confidence findings.
     const rescan = await scan(result.sanitized, 'large.redacted.log')
     expect(rescan.result.findings.filter((finding) => finding.confidence >= 0.85 && !finding.placeholder)).toHaveLength(0)
+  })
+})
+
+describe('support-log hardening regressions', () => {
+  it('detects escaped Docker JSONL, YAML block scalars, Azure account keys, single-char passwords and double encoding', async () => {
+    const dockerJsonl = [
+      JSON.stringify({ log: '{"password":"docker-secret-123","msg":"login failed"}\n', stream: 'stdout' }),
+      JSON.stringify({ log: 'GET /health 200\n', stream: 'stdout' }),
+    ].join('\n')
+    const dockerFinding = (await scan(dockerJsonl, 'docker.log')).result.findings.find(
+      (finding) => finding.type === 'password-field',
+    )
+    expect(dockerFinding).toBeDefined()
+    expect(dockerFinding?.maskedPreview).not.toContain('docker-secret-123')
+
+    const yaml = 'password: |\n  yaml-secret-line-1\n  yaml-secret-line-2\nnext: ok\n'
+    const yamlAnalysis = await scan(yaml, 'config.yaml')
+    const yamlFinding = yamlAnalysis.result.findings.find((finding) => finding.type === 'password-field')
+    expect(yamlFinding).toBeDefined()
+    const yamlRedacted = await redactDocument(yamlAnalysis, allDecisions(yamlAnalysis.result.findings))
+    expect(yamlRedacted.sanitized).not.toContain('yaml-secret-line-1')
+    expect(yamlRedacted.sanitized.split('\n').length).toBe(yaml.split('\n').length)
+
+    const azure =
+      'DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH==;EndpointSuffix=core.windows.net'
+    const azureFinding = (await scan(azure, 'azure.log')).result.findings.find(
+      (finding) => finding.type === 'storage-key-field',
+    )
+    expect(azureFinding).toBeDefined()
+    expect(azureFinding && isBlockingFinding(azureFinding)).toBe(true)
+
+    const singleChar = await scan('password=x', 'single.log')
+    expect(singleChar.result.findings.some((finding) => finding.type === 'password-field')).toBe(true)
+
+    const doubleEncoded = 'https://x.example/cb?next=https%253A%252F%252Fapp.example%252F%253Ftoken%253DDEMO_SECRET_123456'
+    const encodedAnalysis = await scan(doubleEncoded, 'encoded.log')
+    const encodedRedacted = await redactDocument(encodedAnalysis, allDecisions(encodedAnalysis.result.findings))
+    expect(encodedRedacted.sanitized).not.toContain('DEMO%255F')
+    expect(encodedRedacted.sanitized).not.toContain('DEMO%5F')
+  })
+
+  it('keeps encoded, cookie and OAuth-code findings blocking after bulk high-confidence redaction', async () => {
+    const base64Password = Buffer.from('password=base64-super-secret').toString('base64')
+    const text = [
+      `blob ${base64Password}`,
+      'GET https://app.example/cb?code=AUTHCODE123456789',
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'https://x.example/',
+                headers: [],
+                cookies: [{ name: 'prefs', value: 'theme=dark-user-123' }],
+                queryString: [],
+              },
+              response: { headers: [], cookies: [], content: { mimeType: 'text/plain', text: '' } },
+            },
+          ],
+        },
+      }),
+    ].join('\n')
+    const analysis = await scan(text, 'encoded.log')
+    const blocking = analysis.result.findings.filter((finding) => isBlockingFinding(finding))
+    expect(blocking.some((finding) => finding.type === 'password-field')).toBe(true)
+    expect(blocking.some((finding) => finding.type === 'query-credential')).toBe(true)
+    const result = await redactDocument(
+      analysis,
+      Object.fromEntries(blocking.map((finding) => [finding.id, 'redact' as const])),
+    )
+    expect(result.remainingHighConfidence).toBe(0)
+    expect(result.sanitized).not.toContain(base64Password)
+    expect(result.sanitized).not.toContain('AUTHCODE123456789')
+
+    const harAnalysis = await scan(
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'https://x.example/',
+                headers: [],
+                cookies: [{ name: 'prefs', value: 'theme=dark-user-123' }],
+                queryString: [],
+              },
+              response: { headers: [], cookies: [], content: { mimeType: 'text/plain', text: '' } },
+            },
+          ],
+        },
+      }),
+      'cookie.har',
+    )
+    const cookie = harAnalysis.result.findings.find((finding) => finding.type === 'cookie')
+    expect(cookie).toBeDefined()
+    expect(cookie && isBlockingFinding(cookie)).toBe(true)
+    expect(cookie && isAllowlistableFinding(cookie)).toBe(false)
+  })
+
+  it('never lets allowlists hide core secret rules, while allowlisting optional PII still works', async () => {
+    const policy = defaultPolicy()
+    const analysis = await scan(buildDemoLog(), 'gateway.demo.log', policy)
+    const jwt = analysis.result.findings.find((finding) => finding.type === 'jwt')!
+    expect(isAllowlistableFinding(jwt)).toBe(false)
+    const withJwtAllowlist: ScanPolicy = {
+      ...policy,
+      allowlist: [
+        {
+          ruleId: jwt.ruleId,
+          valueHash: jwt.valueHash,
+          label: 'attempted bypass',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }
+    const rescanned = await scan(buildDemoLog(), 'gateway.demo.log', withJwtAllowlist)
+    expect(rescanned.result.findings.some((finding) => finding.type === 'jwt')).toBe(true)
+
+    const decisions = Object.fromEntries(
+      analysis.result.findings.map((finding) => [
+        finding.id,
+        finding.id === jwt.id ? ('false-positive' as const) : ('redact' as const),
+      ]),
+    )
+    const result = await redactDocument(analysis, decisions)
+    expect(result.sanitized).toContain(DEMO_JWT)
+    expect(result.allowlistHashes).not.toContain(jwt.valueHash)
+    expect(result.remainingHighConfidence).toBeGreaterThan(0)
   })
 })

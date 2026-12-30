@@ -1,6 +1,11 @@
 import { useCallback, useMemo, useState } from 'react'
 import type { FindingDecision, PublicFinding, ScanResult, Severity } from '../lib/security/types.ts'
-import { HIGH_CONFIDENCE_THRESHOLD } from '../lib/security/policy.ts'
+import {
+  HIGH_CONFIDENCE_THRESHOLD,
+  isAllowlistableFinding,
+  isBlockingFinding,
+  isResolvedForSend,
+} from '../lib/security/policy.ts'
 import { categoryLabel, formatNumber, severityLabel } from '../lib/format.ts'
 import { Badge, Panel } from './ui.tsx'
 import { Icon } from './Icon.tsx'
@@ -58,7 +63,7 @@ export function FindingsPanel({
       if (decision === 'redact') redacted += 1
       if (decision === 'keep') kept += 1
       if (decision === 'false-positive') falsePositive += 1
-      if (finding.confidence >= HIGH_CONFIDENCE_THRESHOLD && decision === 'unreviewed') unreviewedHigh += 1
+      if (isBlockingFinding(finding) && decision === 'unreviewed') unreviewedHigh += 1
     }
     return { reviewed, unreviewedHigh, redacted, kept, falsePositive, total: result.findings.length }
   }, [result.findings, decisionOf])
@@ -87,15 +92,11 @@ export function FindingsPanel({
   const pageRows = filtered.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE)
 
   const highConfidenceIds = result.findings
-    .filter(
-      (finding) =>
-        finding.confidence >= HIGH_CONFIDENCE_THRESHOLD &&
-        decisionOf(finding.id) !== 'false-positive',
-    )
+    .filter((finding) => !isResolvedForSend(finding, decisionOf(finding.id)))
     .map((finding) => finding.id)
 
   const keepableFilteredIds = filtered
-    .filter((finding) => finding.confidence < HIGH_CONFIDENCE_THRESHOLD)
+    .filter((finding) => !isBlockingFinding(finding))
     .map((finding) => finding.id)
 
   return (
@@ -289,8 +290,9 @@ export function FindingsPanel({
             </div>
           </div>
           <p className="fine-print">
-            High-confidence findings (≥ {Math.round(HIGH_CONFIDENCE_THRESHOLD * 100)}%) cannot be kept raw: redact them, or mark false positive to add a
-            salted value hash to this project&apos;s allowlist. False positives stay in the sanitized output but are allowlisted in the server gate.
+            Blocking high-confidence findings (core secrets, cookies, encoded credentials, OAuth codes and other ≥ {Math.round(HIGH_CONFIDENCE_THRESHOLD * 100)}%
+            matches) must be redacted; false-positive allowlists cannot bypass core secret rules in the server gate. False positives are available for
+            optional PII (emails/usernames/IPs/hostnames), entropy and custom rules, and store only salted value hashes.
           </p>
         </>
       )}
@@ -307,7 +309,8 @@ function FindingRow({
   decision: FindingDecision
   onDecide: (decision: FindingDecision) => void
 }) {
-  const high = finding.confidence >= HIGH_CONFIDENCE_THRESHOLD
+  const high = isBlockingFinding(finding)
+  const allowlistable = isAllowlistableFinding(finding)
   const severity = finding.severity as Severity
   return (
     <tr className={`finding-row finding-${decision}`}>
@@ -362,8 +365,13 @@ function FindingRow({
           <button
             type="button"
             className={`btn btn-xs ${decision === 'false-positive' ? 'btn-info' : ''}`}
+            disabled={!allowlistable}
             onClick={() => onDecide('false-positive')}
-            title="Keep the value, add its salted hash to the project allowlist, and allow it past the server gate"
+            title={
+              allowlistable
+                ? 'Keep the value, add its salted hash to the project allowlist, and allow it past the server gate'
+                : 'Core secret rules cannot be allowlisted for model egress; redact this finding.'
+            }
           >
             False positive
           </button>
