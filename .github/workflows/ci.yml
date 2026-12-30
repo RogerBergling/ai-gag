@@ -204,7 +204,7 @@ jobs:
 
           asset=$(curl --fail --silent http://127.0.0.1:8080/ | grep -oE '/assets/[^"]+\.js' | head -n 1)
           test -n "$asset"
-          curl --silent --show-error --head "http://127.0.0.1:8080$asset" | grep -qi 'cache-control: max-age=31536000'
+          curl --silent --show-error --head "http://127.0.0.1:8080$asset" | grep -qi 'cache-control:.*max-age=31536000'
 
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST http://127.0.0.1:8080/)
           test "$status" = "405"
