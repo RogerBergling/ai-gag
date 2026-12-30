@@ -173,6 +173,44 @@ function sanitizeAudit(
           stringCount: nonNegativeInt(binaryRaw.stringCount),
         }
       : null
+  const bundleRaw = asRecord(record.bundle)
+  const bundleFilesRaw = Array.isArray(bundleRaw?.files) ? bundleRaw.files.slice(0, 16) : []
+  const bundleFiles: NonNullable<AuditSummary['bundle']>['files'] = []
+  for (const item of bundleFilesRaw) {
+    const entry = asRecord(item)
+    if (!entry) continue
+    const fileName = cleanString(entry.fileName, 160)
+    if (!fileName) continue
+    const formatRaw = entry.format
+    const format: DocumentFormat =
+      formatRaw === 'har' || formatRaw === 'json' || formatRaw === 'log' || formatRaw === 'text' ? formatRaw : 'text'
+    const fileCounts = asRecord(entry.counts) ?? {}
+    const originalSha = cleanString(entry.originalSha256, 64).toLowerCase()
+    const sanitizedSha = cleanString(entry.sanitizedSha256, 64).toLowerCase()
+    bundleFiles.push({
+      fileName,
+      format,
+      ...(entry.sourceKind === 'binary' ? { sourceKind: 'binary' as const } : {}),
+      ...(typeof entry.binaryLabel === 'string' && entry.binaryLabel.trim()
+        ? { binaryLabel: cleanString(entry.binaryLabel, 100) }
+        : {}),
+      originalSha256: /^[a-f0-9]{64}$/.test(originalSha) ? originalSha : verified.originalSha256,
+      sanitizedSha256: /^[a-f0-9]{64}$/.test(sanitizedSha) ? sanitizedSha : verified.sha256,
+      originalBytes: nonNegativeInt(entry.originalBytes),
+      sanitizedBytes: nonNegativeInt(entry.sanitizedBytes),
+      counts: {
+        total: nonNegativeInt(fileCounts.total),
+        redacted: nonNegativeInt(fileCounts.redacted),
+        kept: nonNegativeInt(fileCounts.kept),
+        falsePositive: nonNegativeInt(fileCounts.falsePositive),
+        unreviewed: nonNegativeInt(fileCounts.unreviewed),
+      },
+    })
+  }
+  const bundleSummary: AuditSummary['bundle'] | null =
+    verified.format === 'text' && bundleFiles.length > 0
+      ? { fileCount: bundleFiles.length, files: bundleFiles }
+      : null
 
   return {
     version: 1,
@@ -180,6 +218,7 @@ function sanitizeAudit(
     fileName: verified.fileName,
     format: verified.format,
     ...(binarySummary ? { sourceKind: 'binary' as const, binary: binarySummary } : {}),
+    ...(bundleSummary ? { bundle: bundleSummary } : {}),
     originalBytes: nonNegativeInt(record.originalBytes, verified.originalBytes),
     sanitizedBytes: verified.sanitizedBytes,
     originalSha256,

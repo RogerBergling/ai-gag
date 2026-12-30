@@ -16,12 +16,14 @@ function sortForReview(findings: PublicFinding[]): PublicFinding[] {
 
 export function ReviewModal({
   open,
+  fileName,
   result,
   decisions,
   onDecide,
   onClose,
 }: {
   open: boolean
+  fileName?: string | null
   result: ScanResult | null
   decisions: Record<string, FindingDecision>
   onDecide: (ids: string[], decision: FindingDecision) => void
@@ -100,6 +102,7 @@ export function ReviewModal({
               <Icon name="shield" size={18} /> Review findings
             </h2>
             <p className="muted small">
+              {fileName ? `${fileName} · ` : ''}
               {reviewed} of {total} reviewed · {unreviewedHigh.length} blocking high-confidence unreviewed
               {unreviewedHigh.length > 0 ? ' · sending is blocked until these are redacted' : ''}
             </p>

@@ -21,6 +21,7 @@ export function AskPanel({
   canSend,
   effective,
   activeSessionId,
+  fileCount,
   onCopyAnswer,
 }: {
   config: PublicConfig | null
@@ -39,9 +40,11 @@ export function AskPanel({
   canSend: boolean
   effective: EffectiveOutput | null
   activeSessionId: string | null
+  fileCount?: number
   onCopyAnswer: () => void
 }) {
   const demo = config?.demoMode === true
+  const multiFile = (fileCount ?? 1) > 1
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant' && message.content.trim())
   const aiDisabled = config?.aiMode === 'disabled'
   const valid = Boolean(effective && effective.remainingHighConfidence === 0 && effective.unresolvedReview === 0)
@@ -77,8 +80,9 @@ export function AskPanel({
           ) : (
             <>
               <strong>Egress warning:</strong> the selected model{' '}
-              {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive the approved sanitized payload as a file
-              attachment plus your question. Raw originals, secret values and the placeholder mapping table never reach the model.
+              {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive the approved sanitized{' '}
+              {multiFile ? `evidence bundle (${fileCount} files)` : 'payload'} as one file attachment plus your question. Raw originals, secret values and
+              the placeholder mapping table never reach the model.
               {selectedModelInfo?.go.training ? ' This model is flagged as training on request data.' : ''}
               {selectedModelInfo?.go.zdr === false ? ' This model is flagged as not ZDR in the live catalog.' : ''}
             </>
@@ -165,8 +169,11 @@ export function AskPanel({
             onChange={(event) => onApprovalChange(event.target.checked)}
           />
           <span>
-            I approve {demo ? 'sending this sanitized payload to the demo simulator' : 'sending this exact sanitized payload to the selected model'}.
-            {effective ? (
+            I approve{' '}
+            {demo
+              ? `sending this sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the demo simulator`
+              : `sending this exact sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the selected model`}
+            .{effective ? (
               <span className="mono approval-hash" title={effective.sha256}>
                 {' '}sha256:{effective.sha256.slice(0, 16)}…
               </span>

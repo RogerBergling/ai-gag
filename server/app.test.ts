@@ -10,6 +10,7 @@ import type { OpenCodeClientLike } from './opencode-client.ts'
 import { MetadataStore } from './store.ts'
 import { WorkspaceManager } from './workspace.ts'
 import { analyzeBinaryDocument } from '../src/lib/binary/analyze.ts'
+import { buildEvidenceBundle } from '../src/lib/bundle.ts'
 import { analyzeDocument, redactDocument } from '../src/lib/security/engine.ts'
 import { defaultPolicy } from '../src/lib/security/policy.ts'
 import type { PublicModel } from '../src/lib/ai/types.ts'
@@ -399,6 +400,95 @@ describe('server-side send gate and live OpenCode flow', () => {
     expect(session.audit.binary.unexpectedField).toBeUndefined()
     expect(JSON.stringify(sessions.body)).not.toContain('server-com-secret-123')
     expect(JSON.stringify(sessions.body)).not.toContain('U0VDUkVUX09SSUdJTkFMX0JJTkFSWV9CQVNFNjQ=')
+  })
+
+  it('accepts a multi-file sanitized bundle and whitelists bundle audit summaries', async () => {
+    const harness = await makeHarness()
+    const policy = defaultPolicy()
+    const firstAnalysis = await analyzeDocument('request password=multi-alpha-secret-123', {
+      fileName: 'app.log',
+      policy,
+    })
+    const firstDecisions = Object.fromEntries(firstAnalysis.result.findings.map((finding) => [finding.id, 'redact' as const]))
+    const firstRedaction = await redactDocument(firstAnalysis, firstDecisions)
+    const secondAnalysis = await analyzeDocument('worker password=multi-beta-secret-456', {
+      fileName: 'debug.log',
+      policy,
+      placeholderPrefix: 'FILE2',
+    })
+    const secondDecisions = Object.fromEntries(secondAnalysis.result.findings.map((finding) => [finding.id, 'redact' as const]))
+    const secondRedaction = await redactDocument(secondAnalysis, secondDecisions)
+    const toEffective = (redaction: typeof firstRedaction) => ({
+      sanitized: redaction.sanitized,
+      sha256: redaction.sanitizedSha256,
+      audit: redaction.audit,
+      allowlistHashes: redaction.allowlistHashes,
+      remainingHighConfidence: redaction.remainingHighConfidence,
+      unresolvedReview: redaction.unresolvedReview,
+      preview: redaction.preview,
+      manualEditsRescanned: redaction.audit.manualEditsRescanned,
+    })
+    const bundle = await buildEvidenceBundle([
+      { fileName: 'app.log', format: 'text', sourceKind: 'text', binaryLabel: null, effective: toEffective(firstRedaction) },
+      { fileName: 'debug.log', format: 'text', sourceKind: 'text', binaryLabel: null, effective: toEffective(secondRedaction) },
+    ])
+    const auditWithExtras = JSON.parse(JSON.stringify(bundle.audit)) as Record<string, any>
+    auditWithExtras.bundle.extra = 'must-drop-bundle-extra'
+    auditWithExtras.bundle.files[0].rawValue = 'must-drop-file-extra'
+    const body = {
+      question: 'Compare both sanitized files and explain what happened.',
+      model: 'deepseek-v4.1-flash',
+      project: 'unit-test',
+      fileName: bundle.audit.fileName,
+      format: 'text',
+      content: bundle.sanitized,
+      sha256: bundle.sha256,
+      originalSha256: bundle.audit.originalSha256,
+      originalBytes: bundle.audit.originalBytes,
+      policy: {
+        profile: policy.profile,
+        pii: policy.pii,
+        entropy: policy.entropy,
+        customRules: policy.customRules,
+        allowlistCount: 0,
+      },
+      allowlistHashes: bundle.allowlistHashes,
+      audit: auditWithExtras,
+      approval: {
+        approved: true,
+        approvedAt: '2026-12-30T12:00:00.000Z',
+        unreviewedHighConfidence: 0,
+      },
+    }
+
+    const result = await jsonRequest(harness.base, '/api/ai/ask', postJson(body))
+    expect(result.response.status).toBe(200)
+    const prompt = harness.promptCalls[0] as Record<string, any>
+    expect(prompt.fileUri).toContain('/evidence-bundle-2-files.txt')
+    expect(prompt.text).toContain('multi-file evidence bundle')
+    expect(prompt.text).not.toContain('multi-alpha-secret-123')
+    expect(prompt.text).not.toContain('multi-beta-secret-456')
+    const filePath = decodeURIComponent(new URL(prompt.fileUri).pathname)
+    const written = await fs.readFile(filePath, 'utf8')
+    expect(written).toContain('===== FILE 1/2: app.log =====')
+    expect(written).toContain('===== FILE 2/2: debug.log =====')
+    expect(written).toContain('[REDACTED:PASSWORD_1]')
+    expect(written).toContain('[REDACTED:FILE2_PASSWORD_1]')
+    expect(written).not.toContain('multi-alpha-secret-123')
+    expect(written).not.toContain('multi-beta-secret-456')
+
+    const sessions = await jsonRequest(harness.base, '/api/sessions')
+    expect(sessions.response.status).toBe(200)
+    const session = sessions.body.sessions[0]
+    expect(session.fileName).toBe('evidence-bundle-2-files.txt')
+    expect(session.audit.bundle.fileCount).toBe(2)
+    expect(session.audit.bundle.files.map((file: { fileName: string }) => file.fileName)).toEqual(['app.log', 'debug.log'])
+    expect(session.audit.serverVerification.passed).toBe(true)
+    const sessionsJson = JSON.stringify(sessions.body)
+    expect(sessionsJson).not.toContain('must-drop-bundle-extra')
+    expect(sessionsJson).not.toContain('must-drop-file-extra')
+    expect(sessionsJson).not.toContain('multi-alpha-secret-123')
+    expect(sessionsJson).not.toContain('multi-beta-secret-456')
   })
 
   it('streams session, delta and done SSE events and never leaks hidden event fields', async () => {

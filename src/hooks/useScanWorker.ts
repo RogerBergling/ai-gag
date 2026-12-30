@@ -20,7 +20,13 @@ interface RequestBase {
   onProgress?: (percent: number, label: string) => void
 }
 
-const REQUEST_TYPES = new Set<WorkerRequest['type']>(['scan', 'redact', 'rescan'])
+const REQUEST_TYPES = new Set<WorkerRequest['type']>(['scan', 'redact', 'rescan', 'discard'])
+
+type WorkerRequestInput = WorkerRequest extends infer Request
+  ? Request extends { id: number }
+    ? Omit<Request, 'id'>
+    : never
+  : never
 
 export function useScanWorker() {
   const workerRef = useRef<Worker | null>(null)
@@ -40,6 +46,7 @@ export function useScanWorker() {
       pendingRef.current.delete(message.id)
       window.clearTimeout(pending.timer)
       if (message.type === 'error') pending.reject(new Error(message.message))
+      else if (message.type === 'discard-result') pending.resolve(undefined)
       else pending.resolve(message.result)
     }
     worker.onerror = () => {
@@ -64,7 +71,7 @@ export function useScanWorker() {
   }, [createWorker])
 
   const request = useCallback(
-    <T,>(payload: Omit<WorkerRequest, 'id'> & { type: WorkerRequest['type'] }, options: RequestBase = {}): Promise<T> => {
+    <T,>(payload: WorkerRequestInput, options: RequestBase = {}): Promise<T> => {
       if (!REQUEST_TYPES.has(payload.type)) return Promise.reject(new Error('Unknown worker request.'))
       const worker = workerRef.current ?? createWorker()
       const id = nextIdRef.current
@@ -95,6 +102,8 @@ export function useScanWorker() {
         fileName: string
         policy: ScanPolicy
         formatHint?: DocumentFormat
+        placeholderPrefix?: string
+        documentId?: string
       },
       options?: RequestBase,
     ): Promise<ScanResult> => request<ScanResult>({ type: 'scan', ...input }, options ?? {}),
@@ -102,8 +111,14 @@ export function useScanWorker() {
   )
 
   const rescan = useCallback(
-    (input: { text: string; fileName: string; policy: ScanPolicy; formatHint: DocumentFormat }): Promise<ScanResult> =>
-      request<ScanResult>({ type: 'rescan', ...input }),
+    (input: {
+      text: string
+      fileName: string
+      policy: ScanPolicy
+      formatHint: DocumentFormat
+      placeholderPrefix?: string
+      documentId?: string
+    }): Promise<ScanResult> => request<ScanResult>({ type: 'rescan', ...input }),
     [request],
   )
 
@@ -116,5 +131,10 @@ export function useScanWorker() {
     [request],
   )
 
-  return { scan, redact, rescan }
+  const discard = useCallback(
+    (scanIds: string[]): Promise<void> => request<void>({ type: 'discard', scanIds }),
+    [request],
+  )
+
+  return { scan, redact, rescan, discard }
 }

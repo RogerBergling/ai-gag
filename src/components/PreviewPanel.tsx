@@ -5,7 +5,7 @@ import { formatBytes, formatNumber, formatTimestamp, severityLabel, shortHash } 
 import { Badge, Panel, Spinner } from './ui.tsx'
 import { Icon } from './Icon.tsx'
 
-function AuditSummaryView({ output }: { output: EffectiveOutput }) {
+export function AuditSummaryView({ output }: { output: EffectiveOutput }) {
   const { audit } = output
   return (
     <div className="audit-box">
@@ -68,6 +68,12 @@ function AuditSummaryView({ output }: { output: EffectiveOutput }) {
         {audit.policy.customRules.length > 0 ? audit.policy.customRules.map((rule) => `${rule.name} (${rule.severity})`).join(', ') : 'none'} · allowlist
         entries: {audit.policy.allowlistCount}.
       </p>
+      {audit.bundle ? (
+        <p className="fine-print">
+          Bundle: {audit.bundle.fileCount} file{audit.bundle.fileCount === 1 ? '' : 's'} ·{' '}
+          {audit.bundle.files.map((file) => `${file.fileName} (${file.format}${file.sourceKind === 'binary' ? ', binary report' : ''})`).join(' · ')}
+        </p>
+      ) : null}
     </div>
   )
 }

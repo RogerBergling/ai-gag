@@ -542,10 +542,20 @@ function targetKey(target: FindingTarget): string {
     .join('\u0001')}:${target.start}:${target.end}`
 }
 
+function normalizePlaceholderPrefix(prefix: string | undefined): string {
+  const normalized = (prefix ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24)
+  return normalized ? `${normalized}_` : ''
+}
+
 function finalizeFindings(
   candidates: Candidate[],
   policy: ScanPolicy,
   warnings: string[],
+  placeholderPrefix?: string,
 ): Promise<{ findings: InternalFinding[]; placeholders: number; duplicateValues: number }> {
   const sorted = [...candidates].sort((left, right) => {
     return (
@@ -586,6 +596,7 @@ function finalizeFindings(
     const typeCounters = new Map<string, number>()
     const usedIds = new Set<string>()
     const findings: InternalFinding[] = []
+    const prefix = normalizePlaceholderPrefix(placeholderPrefix)
     let duplicateValues = 0
     let placeholderCount = 0
 
@@ -598,7 +609,7 @@ function finalizeFindings(
       } else {
         const next = (typeCounters.get(placeholderType) ?? 0) + 1
         typeCounters.set(placeholderType, next)
-        placeholder = `[REDACTED:${placeholderType}_${next}]`
+        placeholder = `[REDACTED:${prefix}${placeholderType}_${next}]`
         placeholderByValue.set(raw.rawValue, placeholder)
         placeholderCount += 1
       }
@@ -691,6 +702,7 @@ export interface AnalyzeOptions {
   fileName: string
   policy: ScanPolicy
   formatHint?: DocumentFormat
+  placeholderPrefix?: string
 }
 
 export async function analyzeDocument(rawText: string, options: AnalyzeOptions): Promise<DocumentAnalysis> {
@@ -716,7 +728,12 @@ export async function analyzeDocument(rawText: string, options: AnalyzeOptions):
     scanTextLeaf(ctx, rawText, { kind: 'text' }, {})
   }
 
-  const { findings, duplicateValues } = await finalizeFindings(ctx.candidates, options.policy, warnings)
+  const { findings, duplicateValues } = await finalizeFindings(
+    ctx.candidates,
+    options.policy,
+    warnings,
+    options.placeholderPrefix,
+  )
   const originalSha256 = await sha256Hex(rawText)
   const counts = buildCounts(findings)
   const meta: ScanMeta = {

@@ -1,8 +1,7 @@
 import { useRef, useState } from 'react'
 import type { PublicConfig } from '../lib/ai/types.ts'
-import type { LoadedFile, UploadSource } from '../lib/appTypes.ts'
+import type { EvidenceListItem, EvidenceUploadInput, UploadSource } from '../lib/appTypes.ts'
 import { DEMO_FILES } from '../lib/demo/demoData.ts'
-import type { ScanResult } from '../lib/security/types.ts'
 import { isBinaryUpload } from '../lib/binary/detect.ts'
 import { formatBytes, formatNumber, shortHash } from '../lib/format.ts'
 import { Badge, Panel, ProgressBar } from './ui.tsx'
@@ -10,107 +9,141 @@ import { Icon } from './Icon.tsx'
 
 export function UploadPanel({
   config,
-  file,
-  scanResult,
-  scanning,
-  progress,
-  scanError,
-  onLoadText,
-  onLoadBinary,
-  onClear,
+  items,
+  activeFileId,
+  maxFiles,
+  uploadError,
+  onLoadInputs,
+  onSelectFile,
+  onRemoveFile,
+  onClearAll,
+  onRedactAllHigh,
 }: {
   config: PublicConfig | null
-  file: LoadedFile | null
-  scanResult: ScanResult | null
-  scanning: boolean
-  progress: { percent: number; label: string }
-  scanError: string | null
-  onLoadText: (input: {
-    fileName: string
-    text: string
-    sizeBytes: number
-    source: UploadSource
-    mimeType: string | null
-    lastModified: number | null
-  }) => void
-  onLoadBinary: (input: {
-    fileName: string
-    buffer: ArrayBuffer
-    sizeBytes: number
-    source: UploadSource
-    mimeType: string | null
-    lastModified: number | null
-  }) => void
-  onClear: () => void
+  items: EvidenceListItem[]
+  activeFileId: string | null
+  maxFiles: number
+  uploadError: string | null
+  onLoadInputs: (inputs: EvidenceUploadInput[]) => void
+  onSelectFile: (id: string) => void
+  onRemoveFile: (id: string) => void
+  onClearAll: () => void
+  onRedactAllHigh: () => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
   const [pasteOpen, setPasteOpen] = useState(false)
   const [pasteName, setPasteName] = useState('pasted-evidence.log')
   const [pasteText, setPasteText] = useState('')
+  const [localError, setLocalError] = useState<string | null>(null)
 
   const maxBytes = (config?.maxUploadMb ?? 20) * 1024 * 1024
+  const active = items.find((item) => item.file.uploadId === activeFileId) ?? items[0] ?? null
+  const remainingSlots = Math.max(0, maxFiles - items.length)
+  const totalPending = items.reduce((total, item) => total + item.highPending, 0)
 
-  const acceptFile = async (picked: File) => {
-    if (picked.size > maxBytes) {
-      onLoadText({
-        fileName: picked.name,
-        text: '',
-        sizeBytes: picked.size,
-        source: 'upload',
-        mimeType: picked.type || null,
-        lastModified: picked.lastModified,
-      })
+  const acceptFiles = async (pickedFiles: File[]) => {
+    if (pickedFiles.length === 0) return
+    if (remainingSlots <= 0) {
+      setLocalError(`At most ${maxFiles} evidence files can be combined in one analysis. Remove a file or clear all first.`)
       return
     }
-    const buffer = await picked.arrayBuffer()
-    const bytes = new Uint8Array(buffer)
-    const fileName = picked.name || 'evidence.txt'
-    if (isBinaryUpload(fileName, bytes)) {
-      onLoadBinary({
-        fileName,
-        buffer,
-        sizeBytes: picked.size,
-        source: 'upload',
-        mimeType: picked.type || null,
-        lastModified: picked.lastModified,
-      })
-      return
+    const selected = pickedFiles.slice(0, remainingSlots)
+    const errors: string[] = []
+    if (selected.length < pickedFiles.length) {
+      errors.push(`Only the first ${selected.length} of ${pickedFiles.length} files were added (limit ${maxFiles} files per bundle).`)
     }
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer).replace(/^\uFEFF/, '')
-    onLoadText({
-      fileName,
-      text,
-      sizeBytes: picked.size,
-      source: 'upload',
-      mimeType: picked.type || null,
-      lastModified: picked.lastModified,
-    })
+    const inputs: EvidenceUploadInput[] = []
+    for (const picked of selected) {
+      const fileName = picked.name || 'evidence.txt'
+      if (picked.size > maxBytes) {
+        errors.push(
+          `${fileName} is ${formatNumber(Math.ceil(picked.size / (1024 * 1024)))} MiB, above MAX_UPLOAD_MB (${config?.maxUploadMb ?? 20} MiB).`,
+        )
+        continue
+      }
+      try {
+        const buffer = await picked.arrayBuffer()
+        const bytes = new Uint8Array(buffer)
+        if (isBinaryUpload(fileName, bytes)) {
+          inputs.push({
+            kind: 'binary',
+            fileName,
+            buffer,
+            sizeBytes: picked.size,
+            source: 'upload',
+            mimeType: picked.type || null,
+            lastModified: picked.lastModified,
+          })
+        } else {
+          const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer).replace(/^\uFEFF/, '')
+          inputs.push({
+            kind: 'text',
+            fileName,
+            text,
+            sizeBytes: picked.size,
+            source: 'upload',
+            mimeType: picked.type || null,
+            lastModified: picked.lastModified,
+          })
+        }
+      } catch {
+        errors.push(`Could not read ${fileName}.`)
+      }
+    }
+    setLocalError(errors.length > 0 ? errors.join(' ') : null)
+    if (inputs.length > 0) onLoadInputs(inputs)
   }
 
   const submitPaste = () => {
     if (!pasteText.trim()) return
+    setLocalError(null)
     const bytes = new TextEncoder().encode(pasteText).byteLength
-    onLoadText({
-      fileName: pasteName.trim() || 'pasted-evidence.txt',
-      text: pasteText,
-      sizeBytes: bytes,
-      source: 'paste',
-      mimeType: 'text/plain',
-      lastModified: null,
-    })
+    onLoadInputs([
+      {
+        kind: 'text',
+        fileName: pasteName.trim() || 'pasted-evidence.txt',
+        text: pasteText,
+        sizeBytes: bytes,
+        source: 'paste',
+        mimeType: 'text/plain',
+        lastModified: null,
+      },
+    ])
     setPasteOpen(false)
+  }
+
+  const loadDemoFixture = (fixture: (typeof DEMO_FILES)[number]) => {
+    setLocalError(null)
+    onLoadInputs([
+      {
+        kind: 'text',
+        fileName: fixture.fileName,
+        text: fixture.content,
+        sizeBytes: new TextEncoder().encode(fixture.content).byteLength,
+        source: 'demo' satisfies UploadSource,
+        mimeType: fixture.id === 'har' ? 'application/json' : 'text/plain',
+        lastModified: null,
+      },
+    ])
   }
 
   return (
     <Panel
       title="Evidence"
-      subtitle="Upload, drop or paste a HAR, JSON, log, text file or Windows binary (EXE/COM/DLL). Scanning and static analysis happen locally in a Web Worker."
+      subtitle="Upload, drop or paste one or more files — HAR, JSON, log, text, Windows binaries (EXE/COM/DLL), or a mix. Each file is parsed and scanned locally in a Web Worker."
       icon="upload"
       actions={
-        file ? (
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClear}>
-            <Icon name="x" size={14} /> Clear
+        items.length > 0 ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              setLocalError(null)
+              onClearAll()
+            }}
+          >
+            <Icon name="x" size={14} /> Clear all
           </button>
         ) : null
       }
@@ -125,18 +158,19 @@ export function UploadPanel({
         onDrop={(event) => {
           event.preventDefault()
           setDragging(false)
-          const picked = event.dataTransfer.files?.[0]
-          if (picked) void acceptFile(picked)
+          const picked = Array.from(event.dataTransfer.files ?? [])
+          if (picked.length > 0) void acceptFiles(picked)
         }}
       >
         <input
           ref={inputRef}
           type="file"
           className="sr-only"
-          aria-label="Choose evidence file"
+          aria-label="Choose evidence files"
+          multiple
           onChange={(event) => {
-            const picked = event.target.files?.[0]
-            if (picked) void acceptFile(picked)
+            const picked = Array.from(event.target.files ?? [])
+            if (picked.length > 0) void acceptFiles(picked)
             event.target.value = ''
           }}
         />
@@ -144,14 +178,14 @@ export function UploadPanel({
           <Icon name="upload" size={24} />
         </div>
         <div className="dropzone-copy">
-          <strong>Drop a file here</strong>
+          <strong>Drop one or more files here</strong>
           <span className="muted small">
-            or choose from your device · max {config?.maxUploadMb ?? 20} MiB (editable with MAX_UPLOAD_MB)
+            or choose from your device · up to {maxFiles} files · max {config?.maxUploadMb ?? 20} MiB each (editable with MAX_UPLOAD_MB)
           </span>
         </div>
         <div className="dropzone-actions">
           <button type="button" className="btn btn-primary" onClick={() => inputRef.current?.click()}>
-            Choose file
+            Choose files
           </button>
           <button type="button" className="btn" onClick={() => setPasteOpen((open) => !open)}>
             Paste text
@@ -178,7 +212,7 @@ export function UploadPanel({
           </label>
           <div className="row gap-8">
             <button type="button" className="btn btn-primary" onClick={submitPaste} disabled={!pasteText.trim()}>
-              Scan pasted text
+              Add pasted text
             </button>
             <span className="muted small">{formatBytes(new TextEncoder().encode(pasteText).byteLength)}</span>
           </div>
@@ -189,7 +223,7 @@ export function UploadPanel({
         <div className="demo-strip">
           <div>
             <strong>Demo evidence</strong>
-            <span className="muted small"> Synthetic HAR and log with fake secrets. Nothing is sent anywhere.</span>
+            <span className="muted small"> Synthetic HAR and log with fake secrets. Add one or both to try multi-file analysis.</span>
           </div>
           <div className="row gap-8 wrap">
             {DEMO_FILES.map((fixture) => (
@@ -197,16 +231,8 @@ export function UploadPanel({
                 key={fixture.id}
                 type="button"
                 className="btn btn-sm"
-                onClick={() =>
-                  onLoadText({
-                    fileName: fixture.fileName,
-                    text: fixture.content,
-                    sizeBytes: new TextEncoder().encode(fixture.content).byteLength,
-                    source: 'demo',
-                    mimeType: fixture.id === 'har' ? 'application/json' : 'text/plain',
-                    lastModified: null,
-                  })
-                }
+                disabled={remainingSlots <= 0}
+                onClick={() => loadDemoFixture(fixture)}
               >
                 {fixture.id === 'har' ? 'Load synthetic HAR' : 'Load synthetic log'}
               </button>
@@ -215,84 +241,167 @@ export function UploadPanel({
         </div>
       ) : null}
 
-      {scanError ? (
+      {uploadError || localError ? (
         <div className="notice notice-danger" role="alert">
-          <Icon name="alert" size={15} /> {scanError}
+          <Icon name="alert" size={15} /> {uploadError ?? localError}
         </div>
       ) : null}
 
-      {file ? (
+      {items.length > 0 ? (
+        <div className="evidence-menu">
+          <div className="evidence-menu-head">
+            <span>
+              <strong>Loaded files</strong>{' '}
+              <span className="muted small">
+                {items.length}/{maxFiles} · click a file to review its findings, redactions and preview
+              </span>
+            </span>
+            {totalPending > 0 ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onRedactAllHigh}
+                title="Redact every unresolved blocking finding in every loaded file"
+              >
+                <Icon name="check" size={13} /> Redact pending in all files ({totalPending})
+              </button>
+            ) : null}
+          </div>
+          <div className="file-list" role="list" aria-label="Loaded evidence files">
+            {items.map((item) => {
+              const { file, scanResult } = item
+              const isActive = item.file.uploadId === active?.file.uploadId
+              const pendingTone = item.unreviewedHigh > 0 ? 'danger' : item.highPending > 0 ? 'warn' : item.scanError ? 'danger' : 'neutral'
+              return (
+                <div key={file.uploadId} className={`file-row ${isActive ? 'file-row-active' : ''}`} role="listitem">
+                  <button
+                    type="button"
+                    className="file-row-main"
+                    aria-pressed={isActive}
+                    onClick={() => onSelectFile(file.uploadId)}
+                  >
+                    <span className="file-row-name mono">{file.fileName}</span>
+                    <span className="file-row-badges">
+                      <Badge tone="neutral">{file.source}</Badge>
+                      {scanResult ? (
+                        <Badge tone="info" {...(scanResult.meta.binary ? { title: scanResult.meta.binary.label } : {})}>
+                          {scanResult.meta.binary
+                            ? `${scanResult.meta.binary.kind.toUpperCase()} · ${scanResult.meta.binary.architecture ?? 'binary'}`
+                            : scanResult.format.toUpperCase()}
+                        </Badge>
+                      ) : null}
+                      {item.scanning ? <Badge tone="accent">scanning {item.scanProgress.percent}%</Badge> : null}
+                      {item.scanError ? <Badge tone="danger">error</Badge> : null}
+                      {item.manualDirty ? <Badge tone="warn">edit pending</Badge> : null}
+                      {scanResult && item.highPending > 0 ? (
+                        <Badge tone={pendingTone}>{formatNumber(item.highPending)} pending</Badge>
+                      ) : scanResult ? (
+                        <Badge tone="good">ready</Badge>
+                      ) : null}
+                    </span>
+                    <span className="file-row-meta">
+                      {formatBytes(file.sizeBytes)}
+                      {scanResult ? ` · ${formatNumber(scanResult.counts.total)} findings` : ''}
+                      {scanResult ? ` · ${formatNumber(item.unreviewedHigh)} unreviewed high` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn file-row-remove"
+                    aria-label={`Remove ${file.fileName}`}
+                    title={`Remove ${file.fileName}`}
+                    onClick={() => onRemoveFile(file.uploadId)}
+                  >
+                    <Icon name="x" size={14} />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {active ? (
         <div className="file-card">
           <div className="file-icon">
             <Icon name="file" size={20} />
           </div>
           <div className="file-main">
             <div className="file-name-row">
-              <strong className="file-name">{file.fileName}</strong>
-              <Badge tone="neutral">{file.source}</Badge>
-              {scanResult ? (
-                <Badge tone="info" {...(scanResult.meta.binary ? { title: scanResult.meta.binary.label } : {})}>
-                  {scanResult.meta.binary
-                    ? `${scanResult.meta.binary.kind.toUpperCase()} · ${scanResult.meta.binary.architecture ?? 'binary'}`
-                    : scanResult.format.toUpperCase()}
+              <strong className="file-name">{active.file.fileName}</strong>
+              <Badge tone="neutral">{active.file.source}</Badge>
+              {active.scanResult ? (
+                <Badge tone="info" {...(active.scanResult.meta.binary ? { title: active.scanResult.meta.binary.label } : {})}>
+                  {active.scanResult.meta.binary
+                    ? `${active.scanResult.meta.binary.kind.toUpperCase()} · ${active.scanResult.meta.binary.architecture ?? 'binary'}`
+                    : active.scanResult.format.toUpperCase()}
                 </Badge>
               ) : null}
-              {scanning ? <Badge tone="accent">scanning</Badge> : null}
+              {active.scanning ? <Badge tone="accent">scanning</Badge> : null}
             </div>
             <div className="file-meta">
-              <span>{formatBytes(file.sizeBytes)}</span>
-              <span>{file.mimeType || 'unknown MIME'}</span>
-              {scanResult ? (
+              <span>{formatBytes(active.file.sizeBytes)}</span>
+              <span>{active.file.mimeType || 'unknown MIME'}</span>
+              {active.scanResult ? (
                 <span>
-                  {formatNumber(scanResult.meta.lines)} {scanResult.meta.binary ? 'report lines' : 'lines'}
+                  {formatNumber(active.scanResult.meta.lines)} {active.scanResult.meta.binary ? 'report lines' : 'lines'}
                 </span>
               ) : null}
-              {scanResult ? <span>sha256:{shortHash(scanResult.meta.originalSha256, 12)}</span> : null}
-              {scanResult?.meta.binary ? <span>{formatNumber(scanResult.meta.binary.stringCount)} strings</span> : null}
-              {scanResult?.meta.binary ? <span>{formatNumber(scanResult.meta.binary.indicators.length)} indicators</span> : null}
+              {active.scanResult ? <span>sha256:{shortHash(active.scanResult.meta.originalSha256, 12)}</span> : null}
+              {active.scanResult?.meta.binary ? <span>{formatNumber(active.scanResult.meta.binary.stringCount)} strings</span> : null}
+              {active.scanResult?.meta.binary ? <span>{formatNumber(active.scanResult.meta.binary.indicators.length)} indicators</span> : null}
             </div>
-            {scanResult ? (
+            {active.scanResult ? (
               <div className="file-meta fine-print">
-                Scanned locally in {scanResult.meta.durationMs} ms · {formatNumber(scanResult.counts.total)} findings ·{' '}
-                {formatNumber(scanResult.duplicateValues)} duplicate occurrence{scanResult.duplicateValues === 1 ? '' : 's'} reused placeholders ·{' '}
-                {scanning ? '' : 'original not uploaded'}
+                Scanned locally in {active.scanResult.meta.durationMs} ms · {formatNumber(active.scanResult.counts.total)} findings ·{' '}
+                {formatNumber(active.scanResult.duplicateValues)} duplicate occurrence{active.scanResult.duplicateValues === 1 ? '' : 's'} reused placeholders ·{' '}
+                {active.scanning ? '' : 'original not uploaded'}
               </div>
             ) : null}
-            {scanResult?.meta.binary ? (
+            {active.scanResult?.meta.binary ? (
               <div className="file-meta fine-print">
-                Static binary analysis only: {scanResult.meta.binary.label}. Original binary stays in the browser and is never sent to the model; only this
+                Static binary analysis only: {active.scanResult.meta.binary.label}. Original binary stays in the browser and is never sent to the model; only this
                 sanitized text report can be downloaded or approved for egress.
               </div>
             ) : null}
           </div>
           <div className="file-stats">
-            {scanResult ? (
+            {active.scanResult ? (
               <>
-                <span className="stat stat-critical" title="Critical findings">{scanResult.counts.critical}</span>
-                <span className="stat stat-high" title="High findings">{scanResult.counts.high}</span>
-                <span className="stat stat-medium" title="Medium findings">{scanResult.counts.medium}</span>
-                <span className="stat stat-low" title="Low findings">{scanResult.counts.low}</span>
+                <span className="stat stat-critical" title="Critical findings">{active.scanResult.counts.critical}</span>
+                <span className="stat stat-high" title="High findings">{active.scanResult.counts.high}</span>
+                <span className="stat stat-medium" title="Medium findings">{active.scanResult.counts.medium}</span>
+                <span className="stat stat-low" title="Low findings">{active.scanResult.counts.low}</span>
               </>
             ) : null}
           </div>
         </div>
       ) : (
-        <p className="fine-print">No file loaded yet. Your original file is never sent to the backend; only the sanitized artifact can cross the gate after approval.</p>
+        <p className="fine-print">
+          No file loaded yet. Load one or several files to analyze them together. Originals are never sent to the backend; only the approved sanitized
+          bundle can cross the gate.
+        </p>
       )}
 
-      {scanning ? (
-        <div className="scan-progress" role="status" aria-live="polite">
-          <div className="scan-progress-head">
-            <strong>{progress.label || 'Scanning locally in Web Worker…'}</strong>
-            <span className="mono">{progress.percent}%</span>
-          </div>
-          <ProgressBar percent={progress.percent} label="Local scan progress" />
+      {active?.scanError ? (
+        <div className="notice notice-danger compact" role="alert">
+          <Icon name="alert" size={14} /> {active.file.fileName}: {active.scanError}
         </div>
       ) : null}
 
-      {scanResult && scanResult.warnings.length > 0 ? (
+      {active?.scanning ? (
+        <div className="scan-progress" role="status" aria-live="polite">
+          <div className="scan-progress-head">
+            <strong>{active.scanProgress.label || 'Scanning locally in Web Worker…'}</strong>
+            <span className="mono">{active.scanProgress.percent}%</span>
+          </div>
+          <ProgressBar percent={active.scanProgress.percent} label="Local scan progress" />
+        </div>
+      ) : null}
+
+      {active?.scanResult && active.scanResult.warnings.length > 0 ? (
         <ul className="warnings">
-          {scanResult.warnings.map((warning) => (
+          {active.scanResult.warnings.map((warning) => (
             <li key={warning}>
               <Icon name="alert" size={14} /> {warning}
             </li>

@@ -745,11 +745,16 @@ export async function analyzeBinaryDocument(
   fileName: string,
   policy: ScanPolicy,
   onProgress?: (percent: number, label: string) => void,
+  placeholderPrefix?: string,
 ): Promise<DocumentAnalysis> {
   onProgress?.(8, 'Parsing binary headers and strings locally')
   const { report, info } = await analyzeBinary(bytes, fileName)
   onProgress?.(55, 'Scanning extracted binary report for secrets')
-  const analysis = await analyzeDocument(report, { fileName, policy })
+  const analysis = await analyzeDocument(report, {
+    fileName,
+    policy,
+    ...(placeholderPrefix ? { placeholderPrefix } : {}),
+  })
   analysis.result.meta.sourceKind = 'binary'
   analysis.result.meta.binary = info
   analysis.result.meta.sizeBytes = info.sizeBytes

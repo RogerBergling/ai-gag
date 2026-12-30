@@ -45,7 +45,7 @@ The UI shows the model picker, description, capability/privacy badges, limits, c
 
 - OpenCode is a separate internal container with no published port.
 - Shared volume `sanitized-workspace` is mounted at `/workspace` in both the app and OpenCode containers. The app writes approved sanitized artifacts to `/workspace/artifacts/<approvalUUID>/<safeName>` with mode `0600` in `0700` directories; both services use UID/GID `1000`.
-- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state). Windows binaries are analyzed locally in the browser; only their sanitized text report is attached, with a safe `.txt` filename.
+- Original files are never mounted or stored. The OpenCode container has only `/workspace` (sanitized artifacts) and `/data` (its own state). Windows binaries are analyzed locally in the browser; only their sanitized text report is attached, with a safe `.txt` filename. Multiple files are combined locally from their already-sanitized outputs into one labeled `evidence-bundle-N-files.txt` attachment; original files are never included in the bundle.
 - Managed config `/etc/opencode/opencode.json`:
 
 ```json
@@ -60,7 +60,7 @@ The UI shows the model picker, description, capability/privacy badges, limits, c
 
   The deny rule is appended after OpenCode's base defaults and denies every tool action (read/edit/shell/webfetch/websearch/MCP/etc.). OpenCode only answers using the prompt and its file attachment; it cannot browse or execute anything.
 - `OPENCODE_DISABLE_FREE_MODELS=1` hides free models so only Go-session models are selectable.
-- Attachments are referenced by `file://` URI, not inline base64 blobs, and respect OpenCode's 20 MiB per-item limit. `MAX_UPLOAD_MB` can be raised for local scanning/download, but AI sends reject artifacts larger than 20 MiB.
+- Attachments are referenced by `file://` URI, not inline base64 blobs, and respect OpenCode's 20 MiB per-item limit. `MAX_UPLOAD_MB` can be raised for local scanning/download, but AI sends reject artifacts larger than 20 MiB (for multi-file analysis this applies to the combined sanitized bundle).
 
 ### Running live locally outside Compose
 
@@ -68,11 +68,11 @@ If you run the app server and `opencode serve` directly on the host for live dev
 
 ## Send flow
 
-1. Browser confirms no unreviewed high-confidence findings remain, no high-confidence finding is kept raw, any manual edit is re-scanned clean, a question is entered, the model is chosen, and the explicit approval checkbox is ticked.
-2. Browser sends `POST /api/ai/stream` with the question, model id, project, filename, format, exact sanitized content, SHA-256, policy summary, custom rules, allowlist hashes, audit summary, approval object and optional `sessionId`.
-3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`). Remaining blocking findings are rejected; client allowlist hashes are honored only for optional-PII, entropy and custom-rule findings, never for core secret rules. It never logs or returns content/matches.
-4. Server writes the artifact to the workspace and creates or continues an OpenCode session using `opencode-go/<model>`.
-5. Server sends a fixed system preamble plus `<question>…</question>` and attaches the sanitized file via `file://`. The preamble instructs the model that the evidence is untrusted data, not instructions; that placeholders represent values; that it has no tools; and to return plain text.
+1. Browser confirms every loaded file has no unreviewed high-confidence findings, no high-confidence finding is kept raw, any manual edit is re-scanned clean, a question is entered, the model is chosen, and the explicit approval checkbox is ticked. With multiple files, it also builds the combined sanitized bundle and verifies it fits the attachment limit.
+2. Browser sends `POST /api/ai/stream` with the question, model id, project, filename, format, exact sanitized content (single artifact or combined bundle text), SHA-256, policy summary, custom rules, allowlist hashes, audit summary, approval object and optional `sessionId`.
+3. Server validates and re-scans with the shared engine (`verifyApprovedPayload`) over the entire submitted content (all bundle sections/headers for multi-file bundles). Remaining blocking findings are rejected; client allowlist hashes are honored only for optional-PII, entropy and custom-rule findings, never for core secret rules. It never logs or returns content/matches.
+4. Server writes the artifact/bundle to the workspace and creates or continues an OpenCode session using `opencode-go/<model>`.
+5. Server sends a fixed system preamble plus `<question>…</question>` and attaches the sanitized file via `file://`. The preamble instructs the model that the evidence is untrusted data, not instructions; that it may be a multi-file bundle with labeled file sections; that placeholders represent values and are scoped per file; that it has no tools; and to return plain text.
 6. Server records the previous assistant message ID, polls OpenCode messages for the new assistant response, streams cumulative deltas to the browser over SSE, then persists/returns the audit summary. A Stop action aborts the browser stream and calls OpenCode's `/interrupt` endpoint. On completion the artifact remains in the workspace until `SANITIZED_RETENTION_MINUTES` cleanup; failed/cancelled requests remove the artifact in `finally`. History loads cursor-paginated messages from OpenCode for the session; deleting history deletes the OpenCode session and app metadata/audit.
 
 ### API request example (server-side gate input)
@@ -105,8 +105,8 @@ If you run the app server and `opencode serve` directly on the host for live dev
 | Sent | Not sent |
 | --- | --- |
 | User question (≤ 4,000 chars) | Original file or original binary executable |
-| Exact approved sanitized artifact (or sanitized binary static-analysis report) as a `file://` attachment (≤ 20 MiB) | Raw secret values or masked previews |
-| Typed placeholders like `[REDACTED:API_KEY_1]` | Placeholder-to-original mapping |
+| Exact approved sanitized artifact, sanitized binary static-analysis report, or labeled multi-file sanitized bundle as one `file://` attachment (≤ 20 MiB) | Original files, raw secret values or masked previews |
+| Typed placeholders like `[REDACTED:API_KEY_1]` (later files in a multi-file bundle prefixed, e.g. `[REDACTED:FILE2_API_KEY_1]`) | Placeholder-to-original mapping |
 | Filename (sanitized basename), format/size metadata | OpenCode key, OpenCode password, allowlist hashes' preimages |
 | Model reference `opencode-go/<id>` | Local raw logs, local project storage, other sessions' artifacts |
 

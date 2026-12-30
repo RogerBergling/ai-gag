@@ -163,6 +163,24 @@ export interface AuditTypeCount {
   unreviewed: number
 }
 
+export interface BundleAuditFile {
+  fileName: string
+  format: DocumentFormat
+  sourceKind?: UploadSourceKind
+  binaryLabel?: string
+  originalSha256: string
+  sanitizedSha256: string
+  originalBytes: number
+  sanitizedBytes: number
+  counts: {
+    total: number
+    redacted: number
+    kept: number
+    falsePositive: number
+    unreviewed: number
+  }
+}
+
 export interface AuditSummary {
   version: 1
   generatedAt: string
@@ -170,6 +188,10 @@ export interface AuditSummary {
   format: DocumentFormat
   sourceKind?: UploadSourceKind
   binary?: Pick<BinaryInfo, 'kind' | 'label' | 'sha256' | 'architecture' | 'indicators' | 'stringCount'>
+  bundle?: {
+    fileCount: number
+    files: BundleAuditFile[]
+  }
   originalBytes: number
   sanitizedBytes: number
   originalSha256: string
@@ -237,6 +259,7 @@ export interface ScanOptions {
   fileName: string
   policy: ScanPolicy
   formatHint?: DocumentFormat
+  placeholderPrefix?: string
 }
 
 export interface DocumentAnalysis {

@@ -1,4 +1,13 @@
-import type { AuditSummary, DiffRow, RedactionPreview, RedactionResult, ScanPolicy } from './security/types.ts'
+import type {
+  AuditSummary,
+  DiffRow,
+  DocumentFormat,
+  RedactionPreview,
+  RedactionResult,
+  ScanPolicy,
+  ScanResult,
+  UploadSourceKind,
+} from './security/types.ts'
 
 export type UploadSource = 'upload' | 'paste' | 'demo'
 
@@ -7,11 +16,45 @@ export interface LoadedFile {
   fileName: string
   text: string
   binary: ArrayBuffer | null
-  sourceKind: 'text' | 'binary'
+  sourceKind: UploadSourceKind
+  /** Additive placeholder namespace for multi-file bundles (empty for the first file). */
+  placeholderPrefix: string
   sizeBytes: number
   source: UploadSource
   mimeType: string | null
   lastModified: number | null
+}
+
+export type EvidenceUploadInput =
+  | {
+      kind: 'text'
+      fileName: string
+      text: string
+      sizeBytes: number
+      source: UploadSource
+      mimeType: string | null
+      lastModified: number | null
+    }
+  | {
+      kind: 'binary'
+      fileName: string
+      buffer: ArrayBuffer
+      sizeBytes: number
+      source: UploadSource
+      mimeType: string | null
+      lastModified: number | null
+    }
+
+export interface EvidenceListItem {
+  file: LoadedFile
+  scanResult: ScanResult | null
+  scanning: boolean
+  scanProgress: { percent: number; label: string }
+  scanError: string | null
+  redactionLoading: boolean
+  manualDirty: boolean
+  unreviewedHigh: number
+  highPending: number
 }
 
 export interface PolicyUi {
@@ -45,6 +88,18 @@ export interface EffectiveOutput {
   unresolvedReview: number
   preview: RedactionPreview
   manualEditsRescanned: boolean
+}
+
+export interface BundleFileInput {
+  fileName: string
+  format: DocumentFormat
+  sourceKind: UploadSourceKind
+  binaryLabel: string | null
+  effective: EffectiveOutput
+}
+
+export interface EffectiveBundle extends EffectiveOutput {
+  fileCount: number
 }
 
 export type { DiffRow }

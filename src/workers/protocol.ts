@@ -9,6 +9,8 @@ export type WorkerRequest =
       fileName: string
       policy: ScanPolicy
       formatHint?: DocumentFormat
+      placeholderPrefix?: string
+      documentId?: string
     }
   | {
       id: number
@@ -24,6 +26,13 @@ export type WorkerRequest =
       fileName: string
       policy: ScanPolicy
       formatHint: DocumentFormat
+      placeholderPrefix?: string
+      documentId?: string
+    }
+  | {
+      id: number
+      type: 'discard'
+      scanIds: string[]
     }
 
 export type WorkerResponse =
@@ -31,4 +40,5 @@ export type WorkerResponse =
   | { type: 'scan-result'; id: number; result: ScanResult }
   | { type: 'redact-result'; id: number; result: RedactionResult }
   | { type: 'rescan-result'; id: number; result: ScanResult }
+  | { type: 'discard-result'; id: number }
   | { type: 'error'; id: number; message: string }

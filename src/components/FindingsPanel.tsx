@@ -27,11 +27,13 @@ function statusTone(status: FindingDecision): 'neutral' | 'good' | 'warn' | 'inf
 }
 
 export function FindingsPanel({
+  fileName,
   result,
   decisions,
   onDecide,
   onOpenReview,
 }: {
+  fileName?: string | null
   result: ScanResult
   decisions: Record<string, FindingDecision>
   onDecide: (ids: string[], decision: FindingDecision) => void
@@ -102,7 +104,7 @@ export function FindingsPanel({
   return (
     <Panel
       title="Findings review"
-      subtitle="Every finding has a stable ID, exact location, masked preview and typed placeholder. Review before anything can be sent."
+      subtitle={`${fileName ? `Active file: ${fileName} · ` : ''}Every finding has a stable ID, exact location, masked preview and typed placeholder. Review every loaded file before anything can be sent.`}
       icon="filter"
       actions={
         <div className="row gap-8 wrap">

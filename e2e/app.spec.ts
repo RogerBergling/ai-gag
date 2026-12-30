@@ -126,6 +126,114 @@ test('uploading a DOS COM binary builds a local static report whose secrets can 
   expect(external).toEqual([])
 })
 
+test('multiple uploaded files are scanned separately and analyzed together as one sanitized bundle', async ({ page }) => {
+  const harSecret = 'HAR_QUERY_SECRET_1234567890'
+  const logSecret = 'debug-secret-789'
+  const har = JSON.stringify(
+    {
+      log: {
+        version: '1.2',
+        creator: { name: 'e2e', version: '1' },
+        entries: [
+          {
+            startedDateTime: '2026-01-01T00:00:00.000Z',
+            time: 10,
+            request: {
+              method: 'GET',
+              url: `https://api.example.test/checkout?access_token=${harSecret}`,
+              httpVersion: 'HTTP/1.1',
+              headers: [{ name: 'Accept', value: 'application/json' }],
+              queryString: [{ name: 'access_token', value: harSecret }],
+              cookies: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              headers: [],
+              cookies: [],
+              content: { size: 2, mimeType: 'application/json', text: '{}' },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 2,
+            },
+            cache: {},
+            timings: { send: 0, wait: 10, receive: 0 },
+          },
+        ],
+      },
+    },
+    null,
+    2,
+  )
+  const log = `2026-01-01T00:00:00Z DEBUG checkout worker password=${logSecret} retrying request`
+
+  await page.goto('/')
+  await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
+  await page.getByRole('button', { name: /Clear all/ }).click()
+  await expect(page.locator('.file-card')).toHaveCount(0)
+
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: 'checkout.har', mimeType: 'application/json', buffer: Buffer.from(har, 'utf8') },
+    { name: 'debug.log', mimeType: 'text/plain', buffer: Buffer.from(log, 'utf8') },
+  ])
+  await expect(page.locator('.file-row')).toHaveCount(2)
+  await expect(page.locator('.file-list')).toContainText('checkout.har')
+  await expect(page.locator('.file-list')).toContainText('debug.log')
+  await expect(page.locator('.file-name')).toContainText('checkout.har')
+  await expect(page.locator('.findings-table')).toContainText('Sensitive query parameter')
+
+  // The second file gets a FILE2_ placeholder namespace and is reviewed independently.
+  await page.locator('.file-row-main').filter({ hasText: 'debug.log' }).click()
+  await expect(page.locator('.file-name')).toContainText('debug.log')
+  await expect(page.locator('.findings-table')).toContainText('Password field')
+  await expect(page.locator('.findings-table')).toContainText('[REDACTED:FILE2_PASSWORD_')
+  await expect(page.locator('.file-row-main').filter({ hasText: 'checkout.har' })).toContainText('findings')
+  await expect(page.locator('.file-row-main').filter({ hasText: 'debug.log' })).toContainText('findings')
+
+  // One action redacts pending blocking findings across every loaded file.
+  const redactAllFiles = page.getByRole('button', { name: /Redact pending in all files/ })
+  await expect(redactAllFiles).toBeVisible()
+  await redactAllFiles.click()
+  await expect(page.locator('.bundle-file-chip')).toHaveCount(2)
+  await expect(page.locator('.bundle-artifact')).toContainText('===== FILE 1/2: checkout.har =====')
+  await expect(page.locator('.bundle-artifact')).toContainText('===== FILE 2/2: debug.log =====')
+  await expect(page.locator('.bundle-artifact')).toContainText('[REDACTED:')
+  const bodyText = await page.locator('body').innerText()
+  expect(bodyText).not.toContain(harSecret)
+  expect(bodyText).not.toContain(logSecret)
+
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: /Download bundle/ }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('evidence-bundle-2-files.txt')
+  const downloaded = await fs.readFile((await download.path()) as string, 'utf8')
+  expect(downloaded).toContain('ai-gag multi-file evidence bundle')
+  expect(downloaded).toContain('===== FILE 1/2: checkout.har =====')
+  expect(downloaded).toContain('===== FILE 2/2: debug.log =====')
+  expect(downloaded).toContain('[REDACTED:TOKEN_1]')
+  expect(downloaded).toContain('[REDACTED:FILE2_PASSWORD_1]')
+  expect(downloaded).not.toContain(harSecret)
+  expect(downloaded).not.toContain(logSecret)
+
+  // The demo simulator accepts the combined bundle and the UI never reveals raw values.
+  await page.locator('.question-input').fill('Compare the HAR request with the debug log and check everything.')
+  await page.locator('.approval-check input').check()
+  const send = page.getByRole('button', { name: /Approve and send to AI/ })
+  await expect(send).toBeEnabled()
+  await send.click()
+  await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
+  await expect(page.locator('.chat-assistant')).toContainText('evidence-bundle-2-files.txt')
+
+  // Removing the active file falls back to the remaining file and removes the combined bundle panel.
+  await page.getByRole('button', { name: 'Remove debug.log' }).click()
+  await expect(page.locator('.file-row')).toHaveCount(1)
+  await expect(page.locator('.file-name')).toContainText('checkout.har')
+  await expect(page.locator('.bundle-file-chip')).toHaveCount(0)
+})
+
 test('review popup, bulk redaction, audit summary, exact sanitized preview and download', async ({ page }) => {
   await page.goto('/')
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
@@ -180,7 +288,8 @@ test('custom regex rule, false-positive allowlist, model selection and demo chat
   await expect(page.locator('.model-detail')).toContainText('Input / 1M')
   await expect(page.locator('.model-detail')).toContainText('Go monthly usage')
 
-  // Load the synthetic log via demo fixture button.
+  // Replace the auto-loaded HAR with the synthetic log fixture.
+  await page.getByRole('button', { name: /Clear all/ }).click()
   await page.getByRole('button', { name: 'Load synthetic log' }).click()
   await expect(page.locator('.file-name')).toContainText('gateway.demo.log')
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()

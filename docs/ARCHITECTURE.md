@@ -8,7 +8,7 @@
 
 ```text
 Browser tab (untrusted input, trusted execution boundary for raw data)
-  File/paste ──► scan.worker.ts
+  File picker/drop/paste (1–8 files) ──► scan.worker.ts (one document analysis per file)
                    ├─ text path: detectFormat (HAR / JSON / text)
                    │    ├─ scanStringContent (patterns, URL/cookies, encoded values, PII, entropy, custom rules)
                    │    ├─ JSON tree walker (paths, headers/cookies/query/form objects, embedded JSON/base64)
@@ -19,8 +19,11 @@ Browser tab (untrusted input, trusted execution boundary for raw data)
                    │    └─ local text report ──► analyzeDocument (same secret scanner as text path)
                    ├─ redactDocument (text spans or edit-tree JSON transforms)
                    └─ audit + SHA-256 + side-by-side diff (binary metadata added to audit)
-  Main thread ──► findings table + review popup + policy/rules/allowlist UI
-              ──► exact sanitized preview + download/export
+  Main thread ──► file list, active-file findings table + review popup + policy/rules/allowlist UI
+              ──► per-file exact sanitized preview + download/export
+              ──► single file: use its effective output
+                  multiple files: buildEvidenceBundle() combines per-file sanitized outputs
+                    into one labeled text bundle (FILE i/N sections) + aggregate audit + hashes
               ──► question + explicit approval
                         │ POST /api/ai/stream (SSE)
                         ▼
@@ -30,7 +33,8 @@ App server
   │    ├─ approval / question / model in live catalog
   │    ├─ content size (MAX_UPLOAD_MB and 20 MiB OpenCode cap)
   │    ├─ SHA-256, HAR/JSON shape, custom regex validation
-  │    └─ re-run shared analyzeDocument + allowlist hash check
+  │    ├─ re-run shared analyzeDocument over submitted artifact/bundle + allowlist hash check
+  │    └─ sanitize/whitelist binary + bundle audit metadata
   ├─ workspace.writeArtifact(/workspace/artifacts/<uuid>/<safeName>)
   ├─ SQLite metadata + audit (no content, questions or answers)
   └─ OpenCodeClient (Basic auth: opencode:<OPENCODE_PASSWORD>)
@@ -60,6 +64,8 @@ OpenCode server (cwd /workspace, /etc/opencode/opencode.json denies all tools)
 | `sha256.ts` | Web Crypto SHA-256 + salted finding value hash (`sha256("ruleId\nrawValue")`) |
 | `filenames.ts` | Basename/extension sanitization, redacted download names and `.binary-analysis.txt` report names |
 | `text.ts` | Control-character stripping without regex control escapes |
+| `../effective.ts` | Per-file effective-output resolution (base redaction vs manual rescan) and finding-readiness counts shared by single-file preview, bundle building and Send gating |
+| `../bundle.ts` | Multi-file sanitized bundle builder: labeled file sections, aggregate counts/by-type/policy audit, per-file manifest, deterministic bundle/original fingerprints, preview truncation and accumulation of allowlist hashes |
 
 ### Binary static analysis
 
@@ -83,13 +89,20 @@ OpenCode server (cwd /workspace, /etc/opencode/opencode.json denies all tools)
 
 ### Stable IDs, placeholders and allowlist
 
-- Finding IDs are deterministic FNV-1a hashes of `ruleId + target path/span + offsets`, with a collision suffix if needed. Repeat scans produce the same IDs.
-- Placeholders are `[REDACTED:<TYPE>_<n>]`, numbered per placeholder type in document order. A raw value map ensures every occurrence of the same value reuses the same placeholder; different values increment the counter.
+- Finding IDs are deterministic FNV-1a hashes of `ruleId + target path/span + offsets`, with a collision suffix if needed. Repeat scans produce the same IDs per file.
+- Placeholders are `[REDACTED:<TYPE>_<n>]`, numbered per placeholder type in document order. A raw value map ensures every occurrence of the same value reuses the same placeholder within that document; different values increment the counter. For multi-file analyses, the first loaded file keeps the default form and later files receive a scoped prefix (`FILE2_`, `FILE3_`, … once) so placeholders from different files cannot collide in the bundle.
 - Raw values never leave Worker memory in public findings. A salted SHA-256 value hash (`ruleId + "\n" + rawValue`) is returned for allowlisting. False-positive decisions add `{ruleId, valueHash, label, createdAt}` to the browser project allowlist and emit the hash in the approval payload, but **only for optional-PII, entropy and custom-rule findings**. Core secret categories (credential/token/key/cloud/database/cookie and card/SSN) are always blocking and non-allowlistable; the server gate ignores client hashes for them. See `isAllowlistableFinding` / `isBlockingFinding` in `policy.ts`.
+
+### Multi-file bundles
+
+- Up to 8 files can be loaded; each has its own `LoadedFile`, Worker analysis/redaction state, decisions, manual-edit state and effective output. Policy/project changes re-scan every loaded file with its preserved decisions and placeholder prefix. The Worker keeps active analyses per document and discards removed/cleared scans.
+- Only when **every** file has an effective output (no blocking findings unresolved/kept, manual edits re-scanned clean) does the browser build the combined bundle. `buildEvidenceBundle` creates a deterministic text attachment: header + note, then one `===== FILE i/N: name =====` section per file containing format, byte counts, original/sanitized fingerprints, finding summary and the exact sanitized content between `--- BEGIN FILE CONTENT ---` / `--- END FILE CONTENT ---` markers. It computes aggregate counts, merged by-type rows, summed placeholders/duplicates, a per-file manifest (`audit.bundle`), a deterministic aggregate original fingerprint, and the SHA-256 of the exact bundle text.
+- The bundle is a text artifact (`format: "text"`, `fileName: "evidence-bundle-N-files.txt"`). The existing server gate validates and re-scans the whole bundle, writes one file, and attaches it as a single `file://` attachment; the system preamble explains that labeled file sections are untrusted evidence and that placeholders are scoped per file. Binary reports inside a bundle are already sanitized text reports, so originals never enter the bundle.
+- The combined sanitized bundle must fit the OpenCode 20 MiB attachment limit; the browser surfaces a blocker before send when it exceeds the configured limit.
 
 ### Manual edits
 
-Editing the sanitized text marks the manual draft dirty and clears the effective output. **Validate & re-scan** sends the edited text to a fresh Worker `analyzeDocument` with the original format hint (strict JSON/HAR). Findings are default-redacted, producing a new cleaned draft and a rescan audit. Further per-finding keep/false-positive choices recompute redaction. Only a clean, non-dirty rescan yields an effective output; the server gate still re-verifies the final text.
+Editing the active file's sanitized text marks that file's manual draft dirty and clears its effective output (and thus the combined bundle when multiple files are loaded). **Validate & re-scan** sends the edited text to a fresh Worker `analyzeDocument` with the original format hint (strict JSON/HAR) and the file's placeholder prefix. Findings are default-redacted, producing a new cleaned draft and a rescan audit. Further per-finding keep/false-positive choices recompute redaction. Only a clean, non-dirty rescan yields an effective output; the server gate still re-verifies the final visible artifact/bundle text. Other files retain their own manual-edit state.
 
 ## Server modules
 
@@ -97,7 +110,7 @@ Editing the sanitized text marks the manual draft dirty and clears the effective
 | --- | --- |
 | `config.ts` | Parses env vars, clamps limits, derives `maxAttachmentBytes`, validates live AI requirements |
 | `app.ts` | HTTP routing, static SPA with CSP/security headers, SSE streaming, rate limiting, same-origin checks, metadata endpoints |
-| `gate.ts` | Approval/artifact validation, server-side re-scan, allowlist hash matching, audit sanitization/merge with server verification, whitelisted binary audit summary |
+| `gate.ts` | Approval/artifact validation, server-side re-scan of artifact or bundle, allowlist hash matching, audit sanitization/merge with server verification, whitelisted binary and bundle audit summaries |
 | `workspace.ts` | Sanitized artifact writing under `/workspace/artifacts/<uuid>/<safeName>` (mode 0600/0700), path confinement, retention cleanup |
 | `store.ts` | SQLite schema: `sessions` + `audits`; metadata/audit only; follow-up audit rows; latest-audit subquery per session (no duplicate rows); cascade delete |
 | `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, latest-assistant baseline, prompt with `file://` attachment, assistant message polling with previous-message exclusion, session interrupt, cursor-paginated history extraction (questions unwrapped from `<question>`), best-effort delete |
@@ -144,11 +157,11 @@ When `DEMO_MODE=true`:
 
 ## Frontend state flow
 
-- `useScanWorker` owns one module Worker; requests are correlated by id with a 60s timeout. Scan progress events update a progress bar.
-- A new file resets scan/manual/chat state and starts a Worker scan. Text files are decoded as UTF-8 and sent as text; binary uploads are kept as an `ArrayBuffer` only for the Worker's local static analysis. Binary `ScanMeta`/`BinaryInfo` drives the file badge, report notice and `.binary-analysis.txt` download name. Policy, project, custom-rule or allowlist-project changes trigger a re-scan preserving decisions by stable finding ID.
-- A redaction effect runs `worker.redact` whenever decisions change, updating the side-by-side preview, audit and effective payload. Raw secrets never cross the Worker boundary in public findings; the sanitized string itself is returned for the approved preview/download/send path (and stays in tab memory).
-- `effective` is non-null only when no high-confidence finding remains unresolved/kept raw and any manual edit has been re-scanned clean; this gates download, copy, approval checkbox and send.
-- History loading fetches metadata/messages from `/api/sessions/:id`; sending with an active session appends to that OpenCode session (new artifact appended to workspace, new audit row, model switched if needed). App DB never stores chat text.
+- `useScanWorker` owns one module Worker; requests are correlated by id with a 60s timeout. Scan progress events update the active file's progress bar. The Worker stores analyses keyed by scan ID, replaces the prior analysis per `documentId`, supports `discard` for removed/cleared files and prunes stale entries.
+- App state holds an ordered list of loaded files (max 8), a per-file UI state map (scan result, decisions, redaction, scanning progress/errors, manual edit, redaction loading) and an `activeFileId`. Adding files assigns a stable ordinal and placeholder prefix (`FILE2`, `FILE3`, … for later files), resets the conversation/session for the new evidence set and starts an independent Worker scan per file. Text files are decoded as UTF-8; binary uploads are kept as an `ArrayBuffer` only for local static analysis. Removing a file, clearing all files or switching files updates active selection and discards removed analyses.
+- Policy/project changes re-scan every loaded file with preserved per-file decisions; per-file decision changes run `worker.redact` for that file. Manual edits/rescans are tracked per file and use that file's placeholder prefix. Raw secrets never cross the Worker boundary in public findings; sanitized strings are returned for preview/download/send and stay in tab memory.
+- Each file's `effective` output is non-null only when no high-confidence finding remains unresolved/kept raw and any manual edit has been re-scanned clean. With one file, that output is the send payload; with multiple files, a memoized `buildEvidenceBundle` effect runs only when all per-file outputs are ready and produces the combined `EffectiveBundle` (cleared immediately when any file changes/scanning/manual-edit is pending). Both bundle button actions and the explicit Send gate use this combined output.
+- History loading fetches metadata/messages from `/api/sessions/:id`; sending with an active session appends to that OpenCode session (new artifact/bundle appended to workspace, new audit row, model switched if needed). App DB never stores chat text.
 
 ## Build and deployment
 

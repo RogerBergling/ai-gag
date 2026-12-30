@@ -4,7 +4,7 @@
 
 **A gag order for your prompts.**
 
-A local-first redaction gate that finds secrets in logs, HAR files and Windows binaries (EXE/COM), lets you review and redact them, and only then allows the sanitized evidence to reach an AI model through your **OpenCode Go** subscription.
+A local-first redaction gate that finds secrets in logs, HAR files and Windows binaries (EXE/COM), combines multiple files into one labeled sanitized bundle, and only then allows the approved evidence to reach an AI model through your **OpenCode Go** subscription.
 
 ![ai-gag social preview — local-first egress gate, HAR + logs, deterministic redaction, OpenCode Go gateway](docs/social-preview.png)
 
@@ -61,15 +61,15 @@ When publishing:
 
 `ai-gag` is an egress control plane for AI prompts:
 
-1. **Load evidence** — file picker, drag-and-drop or paste a HAR, JSON, log or any text file, or select a Windows binary (`.exe`, `.com`, `.dll`, `.sys`, `.scr`, MZ/PE). The raw file stays in the browser; text and static binary analysis run in a Web Worker. No network request is made on upload.
+1. **Load one or more evidence files** — pick or drop several files at once (up to 8), paste text, or add a single file. Mix HAR, JSON, logs/text and Windows binaries (`.exe`, `.com`, `.dll`, `.sys`, `.scr`, MZ/PE) in the same analysis. Raw files stay in the browser; each file is parsed and scanned in a Web Worker. No network request is made on upload.
 2. **Scan deterministically** — structured HAR inspection (headers, cookies, query strings, URL userinfo, JSON/form/POST/response bodies, WebSocket messages, base64 and URL-encoded values) plus log scanning for bearer/basic auth, JWTs, common API key prefixes, cloud/provider tokens, PEM blocks, database connection strings, session cookies, sensitive fields, optional PII and entropy-based unknown secrets. For Windows binaries, `ai-gag` performs static-only analysis (PE headers, sections/entropy/flags, imports/exports, overlay, Authenticode table presence, ASCII + UTF-16LE strings and heuristic indicators), then runs the extracted text report through the same secret scanner and redactor.
-3. **Review every finding** — masked preview, exact source location/field/line, confidence, severity and stable ID. Actions: **Redact**, **Keep** (non-blocking only) or **False positive** (optional PII/heuristic/custom rules only; adds a salted value hash to the project allowlist). Core secret rules (credentials, tokens, keys, cloud/database secrets, cookies, cards/SSN blocks) can never be kept raw or allowlisted away for model egress — they must be redacted. A focused popup lets you review one by one with keyboard shortcuts; the table supports search, severity/category/status filters and bulk actions.
+3. **Review every finding** — each loaded file has its own findings table, review popup and preview. Masked preview, exact source location/field/line, confidence, severity and stable ID. Actions: **Redact**, **Keep** (non-blocking only) or **False positive** (optional PII/heuristic/custom rules only; adds a salted value hash to the project allowlist). Core secret rules (credentials, tokens, keys, cloud/database secrets, cookies, cards/SSN blocks) can never be kept raw or allowlisted away for model egress — they must be redacted. A focused popup lets you review one by one with keyboard shortcuts; the table supports search, severity/category/status filters and bulk actions, plus **Redact pending in all files**.
 4. **Customize per project** — policy profiles (strict / balanced / internal), optional PII toggles, tunable entropy threshold, custom regex rules and allowlists. Projects live in browser local storage; raw values are never stored in allowlists, only salted hashes.
-5. **Redact with typed placeholders** — repeated values share one stable placeholder like `[REDACTED:API_KEY_1]`; different values get `_2`, `_3` and so on. The placeholder-to-original mapping stays in local Worker memory and is never serialized, logged or sent to the model.
-6. **Preview and audit** — side-by-side original (all detected values masked) vs exact sanitized payload, changed-line highlighting, SHA-256 fingerprints, counts by type/severity, policy/rules used and timestamp. Download the sanitized file or audit JSON. HAR/JSON stays valid JSON; log line structure (including multiline PEM blocks) is preserved. For binaries, the original executable never leaves the browser: the sanitized preview/download is the text report (`.binary-analysis.txt`), and server attachments are stored as safe `.txt` files.
-7. **Re-scan manual edits** — edit the sanitized output, validate it in the Worker, resolve any post-edit findings and only then unlock download/send. Invalid HAR/JSON is rejected.
-8. **Approve once, explicitly** — the sanitized preview is locked until high-confidence findings are redacted or marked false positive. After reviewing, tick the approval checkbox and press **Approve and send to AI**.
-9. **Server-side gate** — the backend re-scans the submitted artifact with the same deterministic scanner, verifies the SHA-256 and JSON shape, checks approval and blocking findings, and refuses unsanitized content even if a client lies. Client-supplied allowlist hashes are honored only for optional-PII, entropy and custom-rule findings; core secret findings must be redacted. Only then does it write the sanitized file into a scoped workspace and call OpenCode.
+5. **Redact with typed placeholders** — repeated values share one stable placeholder like `[REDACTED:API_KEY_1]`; different values get `_2`, `_3` and so on. In multi-file bundles, later files get a file-scoped prefix such as `[REDACTED:FILE2_API_KEY_1]` so different values in different files cannot be conflated. The placeholder-to-original mapping stays in local Worker memory and is never serialized, logged or sent to the model.
+6. **Preview and audit** — side-by-side original (all detected values masked) vs exact sanitized payload, changed-line highlighting, SHA-256 fingerprints, counts by type/severity, policy/rules used and timestamp. Download the active sanitized file or audit JSON. HAR/JSON stays valid JSON; log line structure (including multiline PEM blocks) is preserved. For binaries, the original executable never leaves the browser: the sanitized preview/download is the text report (`.binary-analysis.txt`), and server attachments are stored as safe `.txt` files. With multiple files, the **Combined evidence bundle** panel shows the exact labeled sanitized attachment (`evidence-bundle-N-files.txt`), aggregate audit and per-file manifest, with its own download/copy/audit actions.
+7. **Re-scan manual edits** — edit a file's sanitized output, validate it in the Worker, resolve any post-edit findings and only then unlock download/send. Invalid HAR/JSON is rejected.
+8. **Approve once, explicitly** — sending stays locked until every loaded file has no unreviewed/kept blocking findings and any manual edit is re-scanned clean. For multiple files, the browser combines the per-file sanitized outputs into one text bundle with clearly labeled `===== FILE i/N: name =====` sections; tick the approval checkbox and press **Approve and send to AI**.
+9. **Server-side gate** — the backend re-scans the submitted artifact (or combined bundle text) with the same deterministic scanner, verifies the SHA-256 and JSON shape, checks approval and blocking findings, and refuses unsanitized content even if a client lies. Client-supplied allowlist hashes are honored only for optional-PII, entropy and custom-rule findings; core secret findings must be redacted. Only then does it write the sanitized file into a scoped workspace and call OpenCode.
 10. **Ask through OpenCode Go** — model picker with live descriptions, capabilities, context/output limits, input/output/cache cost per 1M tokens, Go monthly usage/plan allowances, training/ZDR/region flags; 5-hour/weekly/monthly Go usage meters; streamed answers; history kept in OpenCode with app metadata stored in SQLite.
 11. **Demo mode** — `DEMO_MODE=true` serves synthetic fixtures, fictional catalog/usage/history and simulated answers. No uploaded content is transmitted and no external request is made. Safe to show anyone.
 
@@ -88,7 +88,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open <http://127.0.0.1:8080>. The synthetic HAR is loaded automatically; use **Review one by one** or **Redact all high-confidence**, inspect the sanitized preview/audit, download the sanitized file, then try the simulated question/answer flow. No external network call is made in demo mode and no file content is sent to the server.
+Open <http://127.0.0.1:8080>. The synthetic HAR is loaded automatically; use **Review one by one** or **Redact all high-confidence**, inspect the sanitized preview/audit, download the sanitized file, then try the simulated question/answer flow. Click **Load synthetic log** to add a second file and try **Redact pending in all files** + **Download bundle** to see the combined multi-file bundle. No external network call is made in demo mode and no file content is sent to the server.
 
 ### Docker with live OpenCode Go
 
@@ -231,20 +231,24 @@ Upload size can be changed by editing `MAX_UPLOAD_MB` and restarting the app con
 ```text
 Browser (local tab)                                   Backend (Docker)                       OpenCode (internal)
 ────────────────────                                  ────────────────                       ───────────────────
-File picker / drop / paste (text, HAR, EXE/COM)
+File picker / drop / paste (1–8 files: text, HAR, EXE/COM)
         │
         ▼
-Web Worker: parse + scan + hash  ── raw file/binary stays in browser Worker memory ──
+Web Worker: per-file parse + scan + redact  ── raw files/binaries stay in browser Worker memory ──
         │
         ▼
-Review findings (popup + table)
+Review each file (popup + table) or bulk redact all files
   Redact / Keep / False positive
   custom regex / allowlist hash
         │
         ▼
-Worker redacts to exact sanitized payload
+Worker redacts each file to its exact sanitized payload
   valid JSON for HAR/JSON, line structure for logs
-  SHA-256 + audit summary (counts/rules, no secrets)
+  file-scoped placeholders + per-file audit (counts/rules, no secrets)
+        │
+        ▼
+Multi-file only: browser combines sanitized outputs into one labeled
+  text evidence bundle + aggregate audit; SHA-256 of exact bundle
         │
         ▼
 Explicit approval checkbox + “Approve and send to AI”
@@ -257,7 +261,7 @@ Explicit approval checkbox + “Approve and send to AI”
                                      unless their salted hash is allowlisted
                                               │
                                               ▼
-                                     Write sanitized file to /workspace/artifacts/<uuid>/
+                                     Write sanitized file/bundle to /workspace/artifacts/<uuid>/
                                      Store SQLite metadata + audit (no secrets)
                                               │  file:// attachment + question
                                               ▼
@@ -274,11 +278,11 @@ Answer window + history (OpenCode stores conversation; app DB stores metadata on
 
 ### What is sent to the model
 
-**Sent:** your question, the exact approved sanitized payload as a `file://` attachment (filename, format, bytes), and the model ID via OpenCode. The sanitized payload contains typed placeholders such as `[REDACTED:JWT_1]` and `[REDACTED:API_KEY_1]`; repeated raw values share one placeholder so the model can reason about them without seeing them.
+**Sent:** your question, the exact approved sanitized payload as a `file://` attachment (filename, format, bytes), and the model ID via OpenCode. With multiple files, that single attachment is a labeled text bundle (`evidence-bundle-N-files.txt`) containing each file's approved sanitized content and metadata (`===== FILE i/N: name =====`, format, size/fingerprints, findings summary). The sanitized payload contains typed placeholders such as `[REDACTED:JWT_1]` and `[REDACTED:API_KEY_1]`; within a file section repeated raw values share one placeholder, and later files are prefixed (`[REDACTED:FILE2_API_KEY_1]`) so placeholders are scoped per file. The model is instructed that bundle sections are untrusted evidence and that placeholders are section-scoped.
 
-**Never sent:** the original upload (including the original binary executable), raw secret values, placeholder-to-original mapping, local project rules raw values, API keys, OpenCode password, allowlist hashes' preimages, server logs of content.
+**Never sent:** the original uploads (including the original binary executable), raw secret values, placeholder-to-original mapping, local project rules raw values, API keys, OpenCode password, allowlist hashes' preimages, server logs of content.
 
-**Server-side gate:** `POST /api/ai/ask` and `/api/ai/stream` accept only a sanitized artifact with `approval.approved === true`, `unreviewedHighConfidence === 0`, matching SHA-256, valid JSON when the format is HAR/JSON, size within limits, and a model present in the live catalog. The server re-runs the deterministic scanner with the submitted policy and custom rules; any high-confidence finding still present must match a salted allowlist hash from a false-positive decision or project allowlist. Error responses include type counts only, never matched values.
+**Server-side gate:** `POST /api/ai/ask` and `/api/ai/stream` accept only a sanitized artifact (or combined bundle text) with `approval.approved === true`, `unreviewedHighConfidence === 0`, matching SHA-256, valid JSON when the format is HAR/JSON, size within limits, and a model present in the live catalog. The server re-runs the deterministic scanner with the submitted policy and custom rules over the entire submitted content (all bundle sections); any high-confidence finding still present must match a salted allowlist hash from a false-positive decision or project allowlist. Error responses include type counts only, never matched values. Bundle audit metadata is re-validated and whitelisted (file names/formats/counts/hashes only) before persistence.
 
 ### Detection coverage
 
@@ -290,14 +294,15 @@ Answer window + history (OpenCode stores conversation; app DB stores metadata on
 | Optional policy | Emails, usernames, IPv4 addresses and hostnames behind toggles; payment cards (Luhn) and SSN-shaped patterns are always detected |
 | Unknown secrets | Tunable Shannon-entropy detection for high-entropy tokens (default 4.5 bits/char, min length 24) |
 | Custom rules | Per-project regex rules with flags, severity and placeholder type; nested quantifiers/backreferences rejected in browser and server; applied to logs and JSON string leaves |
-| Stable IDs | Deterministic FNV-1a IDs from rule + location + span; repeated values reuse one stable typed placeholder |
+| Stable IDs | Deterministic FNV-1a IDs from rule + location + span; repeated values reuse one stable typed placeholder within a file |
+| Multi-file bundles | Up to 8 files scanned/redacted independently; combined into one labeled sanitized text bundle with aggregate audit, per-file manifest and file-scoped placeholders (later files prefixed `FILE2_`, `FILE3_`, …); every file must pass review before the bundle unlocks |
 | Redaction integrity | HAR/JSON reconstructed as valid JSON; logs keep line counts including multiline blocks; manual edits re-scanned in Worker and again by server gate |
 
-Limitations: pattern detection is best-effort and cannot prove a file is safe. Unknown formats, data outside scanned text, or secrets transformed in ways the detector does not model can survive. Binary support is **static analysis only** for PE/MZ/COM-style files: it does not execute, disassemble, unpack, decompress, emulate, verify signatures cryptographically, sandbox or issue a malware verdict. Analysis is bounded to the first 1,200 printable strings (4+ chars, up to 300 chars each), 64 MiB for string scanning, 4 MiB per-section/16 MiB total section/8 MiB overall entropy samples and a 450,000-character report; large, packed, encrypted or truncated binaries may hide additional strings or code. Non-PE `.com`/MZ files are analyzed only for entropy, strings and indicators. EVTX event logs, compressed archives (`.gz`/`.zip`), UTF-16 logs, multi-file bundles and raw-log search/timeline correlation are not supported yet; files over `MAX_UPLOAD_MB` are rejected and artifacts over 20 MiB cannot be attached to OpenCode. Entropy findings are medium confidence and can produce false positives. Review the exact sanitized preview; for high-risk data consider removing or trimming the artifact. See [docs/SUPPORT.md](docs/SUPPORT.md) for the support-readiness checklist.
+Limitations: pattern detection is best-effort and cannot prove a file is safe. Unknown formats, data outside scanned text, or secrets transformed in ways the detector does not model can survive. Binary support is **static analysis only** for PE/MZ/COM-style files: it does not execute, disassemble, unpack, decompress, emulate, verify signatures cryptographically, sandbox or issue a malware verdict. Analysis is bounded to the first 1,200 printable strings (4+ chars, up to 300 chars each), 64 MiB for string scanning, 4 MiB per-section/16 MiB total section/8 MiB overall entropy samples and a 450,000-character report; large, packed, encrypted or truncated binaries may hide additional strings or code. Non-PE `.com`/MZ files are analyzed only for entropy, strings and indicators. Multi-file analysis combines up to 8 files per request by embedding each file's sanitized content in a labeled text bundle; the combined sanitized bundle (like any attachment) must fit within the 20 MiB OpenCode per-item limit, files over `MAX_UPLOAD_MB` are rejected, archives (`.gz`/`.zip`) are not unpacked, and cross-file correlation is performed by the model over the labeled bundle rather than by a separate local correlation engine. Placeholders are scoped per file (not unified across files). EVTX event logs, compressed archives, UTF-16 logs and raw-log search/timeline correlation are not supported yet. Entropy findings are medium confidence and can produce false positives. Review the exact sanitized preview; for high-risk data consider removing or trimming the artifact. See [docs/SUPPORT.md](docs/SUPPORT.md) for the support-readiness checklist.
 
 ## Security model in one minute
 
-- **Original stays in the browser.** Upload/scan/review/redact/preview/download happen in the tab; the Worker holds raw content and placeholder mappings. The backend never receives the original file. For Windows binaries, the original executable stays in Worker memory and only the generated static-analysis text report is scanned, redacted, downloaded or approved; the backend receives only that sanitized report and a whitelisted binary metadata summary (label, kind, SHA-256, architecture, indicators, string count).
+- **Originals stay in the browser.** Upload/scan/review/redact/preview/download happen in the tab; the Worker holds raw content, per-file analyses and placeholder mappings. The backend never receives original files. For Windows binaries, the original executable stays in Worker memory and only the generated static-analysis text report is scanned, redacted, downloaded or approved. For multiple files, the combined bundle is assembled locally from each file's already-sanitized output; no original content is included, and the backend receives only that sanitized bundle text plus whitelisted per-file/binary audit metadata.
 - **Deterministic detection, no AI redaction.** Detection, redaction, custom-rule execution and the server send gate share one TypeScript engine. The AI is never asked to find or redact secrets.
 - **Fail-closed gates in browser + server.** Sending is disabled while blocking findings remain unresolved. Core secret findings (credentials, tokens, keys, cloud/database secrets, cookies, cards/SSN blocks) must be redacted and cannot be overridden by a client allowlist; false-positive allowlisting is limited to optional-PII, entropy and custom-rule findings using salted hashes. The server independently re-scans and rejects unsanitized artifacts even if the browser is bypassed.
 - **No raw secrets in logs/audit/DB.** Audit records counts by type/severity, policy/rules used, timestamps and SHA-256 fingerprints. App SQLite stores session metadata (title, project, model, filename, artifact hash, OpenCode session ID, latest audit JSON) only; it does not store questions, answers, artifacts or raw secrets. Conversation history stays in OpenCode's own volume.
@@ -305,7 +310,7 @@ Limitations: pattern detection is best-effort and cannot prove a file is safe. U
 - **Scoped OpenCode workspace.** The OpenCode container has no published port, runs with a read-only root filesystem, drops all capabilities and sees only the shared `/workspace` volume containing approved sanitized artifacts plus its own `/data` state volume. Originals are never mounted. Managed `/etc/opencode/opencode.json` denies **every** tool with `{"action":"*","resource":"*","effect":"deny"}`, so the model cannot read files, run shell commands or browse the network. The app writes sanitized artifacts under `/workspace/artifacts/<approvalUuid>/<safeName>` with traversal-proof names and private permissions.
 - **Secrets stay server-side.** `OPENCODE_API_KEY` and `OPENCODE_PASSWORD` live only in server environment variables; the browser only calls same-origin `/api/*`. The model catalog and usage endpoints are proxied through the server; keys are never returned. CSP is restrictive (`default-src 'self'`, `script-src 'self'`, `connect-src 'self'`, no inline scripts, no third-party origins, `frame-ancestors 'none'`, `object-src 'none'`).
 - **Untrusted content is text only.** React renders uploaded content as text nodes in `<pre>`/table cells; no `dangerouslySetInnerHTML`, `innerHTML` or `eval`. The system preamble tells the model evidence is untrusted data and not instructions; tools are denied regardless.
-- **Input hardening.** `MAX_UPLOAD_MB` limit enforced in browser and server; filename sanitization (basename, allowed chars/extensions, no traversal, path confinement); JSON/HAR shape validation; binary static-analysis caps (sections/imports/exports/strings/report size) and bounded PE parsing; custom regex length/flag/ReDoS heuristics; request body limits; per-client rate limit; same-origin check on POST/DELETE; no login by design for internal/loopback deployment.
+- **Input hardening.** `MAX_UPLOAD_MB` limit enforced in browser and server; up to 8 evidence files per bundle; combined bundle checked against the OpenCode attachment limit; filename sanitization (basename, allowed chars/extensions, no traversal, path confinement); JSON/HAR shape validation; binary static-analysis caps (sections/imports/exports/strings/report size) and bounded PE parsing; custom regex length/flag/ReDoS heuristics; request body limits; per-client rate limit; same-origin check on POST/DELETE; no login by design for internal/loopback deployment.
 - **Retention.** Originals are never stored server-side. Sanitized workspace files are removed after `SANITIZED_RETENTION_MINUTES` (default 60). OpenCode session context persists in its data volume until the session is deleted from the History panel or the volume is removed. Delete `.env`/rotate the Go key if the host is compromised.
 - **Container hardening.** Non-root UID/GID 1000, read-only root filesystem, `no-new-privileges`, all capabilities dropped, PID/memory limits, loopback-only published app port, internal-only OpenCode, security headers and no server tokens.
 - **Supply chain.** Runtime dependencies are React/React DOM only; the server bundle and SPA are fully bundled and run on Node 24 built-ins (`node:sqlite`, `http`). Lockfile committed, `npm ci`, dependency audit, Gitleaks, CodeQL, Vitest, Playwright, Trivy `HIGH,CRITICAL` `ignore-unfixed` `scanners: vuln`, multi-arch GHCR publish with SBOM/provenance and cosign signatures. GitHub Actions pinned to commit SHAs.
@@ -330,6 +335,9 @@ src/
                              hashing, policy, safe filenames (+ tests)
     binary/                  local binary detection + static PE/MZ/COM analyzer
                              and report generator (+ tests)
+    bundle.ts                multi-file sanitized bundle builder, aggregate audit
+                             and preview (+ tests)
+    effective.ts             shared per-file effective-output/manual-edit logic
     ai/client.ts             same-origin API + SSE client
     demo/demoData.ts         synthetic HAR/log/models/usage/history for demo + tests
     projectStore.ts          browser-local projects, custom rules and allowlist hashes
@@ -364,8 +372,9 @@ Dockerfile / compose.yaml    hardened app + internal OpenCode gateway
 
 - **Unit/engine tests** (`src/lib/security/engine.test.ts`): structured HAR headers/cookies/query/JSON/base64, logs, JWT, PEM multiline, URL-encoded/base64, duplicates/placeholders, stable IDs, custom rules, false positives/allowlist, PII toggles, entropy threshold, audit/hash, large log (2,500 findings) and redaction validity.
 - **Binary tests** (`src/lib/binary/analyze.test.ts`): PE32+ header/section/overlay/indicator parsing, COM/MZ handling, ASCII/UTF-16LE string extraction, secret scanning over the report, redaction with `binary` metadata preserved in audit.
-- **Server tests** (`server/*.test.ts`): gate rejections (approval, unreviewed, hash, JSON, model, origin, oversize, traversal, custom regex), live OpenCode flow with mocked client proving outbound prompt contains placeholders and never raw secrets, approved binary report stored as `.txt` with whitelisted binary audit metadata, logs/DB/audit contain no raw secrets, SSE streaming, history/deletion, catalog/usage mapping, OpenCode client protocol, workspace permissions/cleanup, demo isolation.
-- **Browser tests** (`e2e/app.spec.ts`): no external network requests/raw secret DOM in demo, review popup, bulk redaction, exact preview/audit/download valid HAR, local COM binary upload/static analysis/redaction/`.binary-analysis.txt` download, custom regex validation/addition, false-positive allowlist hash, model picker, simulated answer/history, manual edit re-scan (invalid JSON rejected, new secret re-redacted before send).
+- **Bundle tests** (`src/lib/bundle.test.ts`): per-file placeholder namespacing, labeled multi-file sections, aggregate counts/audit/per-file manifest, deterministic hashes and raw-secret absence.
+- **Server tests** (`server/*.test.ts`): gate rejections (approval, unreviewed, hash, JSON, model, origin, oversize, traversal, custom regex), live OpenCode flow with mocked client proving outbound prompt contains placeholders and never raw secrets, approved binary report stored as `.txt` with whitelisted binary audit metadata, approved multi-file bundle stored as one `.txt` with whitelisted per-file audit metadata, logs/DB/audit contain no raw secrets, SSE streaming, history/deletion, catalog/usage mapping, OpenCode client protocol, workspace permissions/cleanup, demo isolation.
+- **Browser tests** (`e2e/app.spec.ts`): no external network requests/raw secret DOM in demo, review popup, bulk redaction, exact preview/audit/download valid HAR, local COM binary upload/static analysis/redaction/`.binary-analysis.txt` download, multi-file upload (HAR + debug log), file-scoped placeholders, bulk redaction across files, combined bundle preview/download/audit and demo send, custom regex validation/addition, false-positive allowlist hash, model picker, simulated answer/history, manual edit re-scan (invalid JSON rejected, new secret re-redacted before send).
 
 ## License
 

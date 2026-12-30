@@ -10,7 +10,16 @@ import type {
 } from './lib/ai/types.ts'
 import { deleteSession, getConfig, getModels, getSessionDetail, getSessions, getUsage, streamAi } from './lib/ai/client.ts'
 import { DEMO_FILES } from './lib/demo/demoData.ts'
-import type { EffectiveOutput, LoadedFile, ManualEditState, PolicyUi, UploadSource } from './lib/appTypes.ts'
+import type {
+  BundleFileInput,
+  EffectiveBundle,
+  EffectiveOutput,
+  EvidenceListItem,
+  EvidenceUploadInput,
+  LoadedFile,
+  ManualEditState,
+  PolicyUi,
+} from './lib/appTypes.ts'
 import { loadProjects, newProject, saveProjects, type Project } from './lib/projectStore.ts'
 import {
   defaultPolicy,
@@ -18,13 +27,14 @@ import {
   isBlockingFinding,
   isResolvedForSend,
 } from './lib/security/policy.ts'
-import { buildSideBySideDiff } from './lib/security/diff.ts'
-import type { AuditSummary, FindingDecision, ScanPolicy, ScanResult } from './lib/security/types.ts'
+import type { AuditSummary, FindingDecision, ScanPolicy } from './lib/security/types.ts'
 import { binaryReportDownloadName, redactedDownloadName } from './lib/security/filenames.ts'
 import { randomUUID } from './lib/security/random.ts'
 import { useScanWorker } from './hooks/useScanWorker.ts'
 import { copyText, downloadText } from './lib/download.ts'
-import { formatNumber } from './lib/format.ts'
+import { formatBytes, formatNumber } from './lib/format.ts'
+import { computeEffectiveOutput, countFindingsState, type RedactionScanState } from './lib/effective.ts'
+import { buildEvidenceBundle, MAX_EVIDENCE_FILES } from './lib/bundle.ts'
 import { Header } from './components/Header.tsx'
 import { ModelPanel } from './components/ModelPanel.tsx'
 import { UploadPanel } from './components/UploadPanel.tsx'
@@ -32,15 +42,32 @@ import { PolicyPanel } from './components/PolicyPanel.tsx'
 import { FindingsPanel } from './components/FindingsPanel.tsx'
 import { ReviewModal } from './components/ReviewModal.tsx'
 import { PreviewPanel } from './components/PreviewPanel.tsx'
+import { BundlePanel } from './components/BundlePanel.tsx'
 import { AskPanel } from './components/AskPanel.tsx'
 import { UsagePanel } from './components/UsagePanel.tsx'
 import { HistoryPanel } from './components/HistoryPanel.tsx'
 import { Icon } from './components/Icon.tsx'
 
-interface ScanState {
-  result: ScanResult
-  decisions: Record<string, FindingDecision>
-  redaction: import('./lib/security/types.ts').RedactionResult | null
+type ScanState = RedactionScanState
+
+interface FileUiState {
+  scanState: ScanState | null
+  scanning: boolean
+  scanProgress: { percent: number; label: string }
+  scanError: string | null
+  redactionLoading: boolean
+  manual: ManualEditState | null
+}
+
+function createFileUiState(): FileUiState {
+  return {
+    scanState: null,
+    scanning: false,
+    scanProgress: { percent: 0, label: '' },
+    scanError: null,
+    redactionLoading: false,
+    manual: null,
+  }
 }
 
 function buildScanPolicy(policy: PolicyUi, project: Project): ScanPolicy {
@@ -53,30 +80,12 @@ function buildScanPolicy(policy: PolicyUi, project: Project): ScanPolicy {
   }
 }
 
-function mergeRescanAudit(base: AuditSummary, rescan: AuditSummary): AuditSummary {
-  const { serverVerification: _serverVerification, ...rest } = base
-  return {
-    ...rest,
-    generatedAt: new Date().toISOString(),
-    sanitizedBytes: rescan.sanitizedBytes,
-    sanitizedSha256: rescan.sanitizedSha256,
-    manualEditsRescanned: true,
-    counts: {
-      total: base.counts.total + rescan.counts.total,
-      redacted: base.counts.redacted + rescan.counts.redacted,
-      kept: base.counts.kept + rescan.counts.kept,
-      falsePositive: base.counts.falsePositive + rescan.counts.falsePositive,
-      unreviewed: rescan.counts.unreviewed,
-      unreviewedHighConfidence: rescan.counts.unreviewedHighConfidence,
-    },
-    byType: [...base.byType, ...rescan.byType],
-    placeholders: base.placeholders + rescan.placeholders,
-    duplicateValues: base.duplicateValues + rescan.duplicateValues,
-  }
+function placeholderPrefixForOrdinal(ordinal: number): string {
+  return ordinal <= 1 ? '' : `FILE${ordinal}`
 }
 
 export default function App() {
-  const { scan: workerScan, redact: workerRedact, rescan: workerRescan } = useScanWorker()
+  const { scan: workerScan, redact: workerRedact, rescan: workerRescan, discard: workerDiscard } = useScanWorker()
 
   const [config, setConfig] = useState<PublicConfig | null>(null)
   const [configError, setConfigError] = useState<string | null>(null)
@@ -100,13 +109,13 @@ export default function App() {
     [projectsState],
   )
 
-  const [file, setFile] = useState<LoadedFile | null>(null)
-  const [scanState, setScanState] = useState<ScanState | null>(null)
-  const [scanning, setScanning] = useState(false)
-  const [scanProgress, setScanProgress] = useState({ percent: 0, label: '' })
-  const [scanError, setScanError] = useState<string | null>(null)
-  const [redactionLoading, setRedactionLoading] = useState(false)
-  const [manual, setManual] = useState<ManualEditState | null>(null)
+  const [files, setFiles] = useState<LoadedFile[]>([])
+  const [fileStates, setFileStates] = useState<Record<string, FileUiState>>({})
+  const [activeFileId, setActiveFileId] = useState<string | null>(null)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const [bundle, setBundle] = useState<EffectiveBundle | null>(null)
+  const [bundleBuilding, setBundleBuilding] = useState(false)
+  const [bundleError, setBundleError] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
 
   const [question, setQuestion] = useState('')
@@ -126,8 +135,10 @@ export default function App() {
 
   const [toast, setToast] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
-  const scanTokenRef = useRef(0)
-  const redactionTokenRef = useRef(0)
+  const nextFileOrdinalRef = useRef(1)
+  const scanTokensRef = useRef(new Map<string, number>())
+  const redactionTokensRef = useRef(new Map<string, number>())
+  const bundleTokenRef = useRef(0)
   const demoLoadedRef = useRef(false)
   const askAbortRef = useRef<AbortController | null>(null)
 
@@ -206,6 +217,47 @@ export default function App() {
     }
   }, [loadBootstrap])
 
+  const updateFileState = useCallback(
+    (fileId: string, updater: (current: FileUiState) => FileUiState) => {
+      setFileStates((previous) => {
+        const current = previous[fileId]
+        if (!current) return previous
+        const next = updater(current)
+        return next === current ? previous : { ...previous, [fileId]: next }
+      })
+    },
+    [],
+  )
+
+  const redactFile = useCallback(
+    async (fileId: string, scanId: string, decisions: Record<string, FindingDecision>, manualEditsRescanned = false) => {
+      const token = (redactionTokensRef.current.get(fileId) ?? 0) + 1
+      redactionTokensRef.current.set(fileId, token)
+      updateFileState(fileId, (current) => ({ ...current, redactionLoading: true, scanError: null }))
+      try {
+        const result = await workerRedact({
+          scanId,
+          decisions,
+          ...(manualEditsRescanned ? { manualEditsRescanned: true } : {}),
+        })
+        if (redactionTokensRef.current.get(fileId) !== token) return
+        updateFileState(fileId, (current) =>
+          current.scanState && current.scanState.result.scanId === result.scanId
+            ? { ...current, scanState: { ...current.scanState, redaction: result }, redactionLoading: false }
+            : { ...current, redactionLoading: false },
+        )
+      } catch (error) {
+        if (redactionTokensRef.current.get(fileId) !== token) return
+        updateFileState(fileId, (current) => ({
+          ...current,
+          redactionLoading: false,
+          scanError: error instanceof Error ? error.message : 'Could not build the redacted preview.',
+        }))
+      }
+    },
+    [updateFileState, workerRedact],
+  )
+
   const performScan = useCallback(
     async (
       targetFile: LoadedFile,
@@ -213,139 +265,159 @@ export default function App() {
       nextProject: Project,
       preserveFrom?: Record<string, FindingDecision>,
     ): Promise<void> => {
-      const token = scanTokenRef.current + 1
-      scanTokenRef.current = token
-      setScanning(true)
-      setScanError(null)
-      setManual(null)
+      const fileId = targetFile.uploadId
+      const token = (scanTokensRef.current.get(fileId) ?? 0) + 1
+      scanTokensRef.current.set(fileId, token)
+      redactionTokensRef.current.set(fileId, (redactionTokensRef.current.get(fileId) ?? 0) + 1)
+      updateFileState(fileId, (current) => ({
+        ...current,
+        scanning: true,
+        scanError: null,
+        manual: null,
+        scanProgress: { percent: 3, label: 'Starting local Web Worker…' },
+        redactionLoading: false,
+      }))
       setApproval(false)
-      setScanProgress({ percent: 3, label: 'Starting local Web Worker…' })
       try {
         const policy = buildScanPolicy(nextPolicyUi, nextProject)
         const scanInput =
           targetFile.sourceKind === 'binary' && targetFile.binary
-            ? { fileName: targetFile.fileName, binary: targetFile.binary, policy }
-            : { fileName: targetFile.fileName, text: targetFile.text, policy }
+            ? {
+                fileName: targetFile.fileName,
+                binary: targetFile.binary,
+                policy,
+                documentId: fileId,
+                ...(targetFile.placeholderPrefix ? { placeholderPrefix: targetFile.placeholderPrefix } : {}),
+              }
+            : {
+                fileName: targetFile.fileName,
+                text: targetFile.text,
+                policy,
+                documentId: fileId,
+                ...(targetFile.placeholderPrefix ? { placeholderPrefix: targetFile.placeholderPrefix } : {}),
+              }
         const result = await workerScan(scanInput, {
           onProgress: (percent, label) => {
-            if (scanTokenRef.current === token) setScanProgress({ percent, label })
+            if (scanTokensRef.current.get(fileId) !== token) return
+            updateFileState(fileId, (current) => ({ ...current, scanProgress: { percent, label } }))
           },
         })
-        if (scanTokenRef.current !== token) return
+        if (scanTokensRef.current.get(fileId) !== token) return
         const decisions: Record<string, FindingDecision> = {}
         for (const finding of result.findings) {
           decisions[finding.id] = preserveFrom?.[finding.id] ?? 'unreviewed'
         }
-        setScanProgress({ percent: 100, label: 'Scan complete' })
-        setScanState({ result, decisions, redaction: null })
-        if (result.meta.format === 'har' || result.meta.format === 'json') {
-          // no-op; format noted for preview
-        }
+        updateFileState(fileId, (current) => ({
+          ...current,
+          scanProgress: { percent: 100, label: 'Scan complete' },
+          scanState: { result, decisions, redaction: null },
+          scanning: false,
+        }))
+        void redactFile(fileId, result.scanId, decisions)
       } catch (error) {
-        if (scanTokenRef.current !== token) return
-        setScanError(error instanceof Error ? error.message : 'The local scan failed.')
-        setScanState(null)
-      } finally {
-        if (scanTokenRef.current === token) setScanning(false)
+        if (scanTokensRef.current.get(fileId) !== token) return
+        updateFileState(fileId, (current) => ({
+          ...current,
+          scanError: error instanceof Error ? error.message : 'The local scan failed.',
+          scanning: false,
+          scanState: null,
+        }))
       }
     },
-    [workerScan],
+    [redactFile, updateFileState, workerScan],
   )
 
-  const handleLoadText = useCallback(
-    (input: {
-      fileName: string
-      text: string
-      sizeBytes: number
-      source: UploadSource
-      mimeType: string | null
-      lastModified: number | null
-    }) => {
-      const maxBytes = (config?.maxUploadMb ?? 20) * 1024 * 1024
-      if (input.sizeBytes > maxBytes) {
-        setScanError(
-          `File is ${formatNumber(Math.ceil(input.sizeBytes / (1024 * 1024)))} MiB, above MAX_UPLOAD_MB (${config?.maxUploadMb ?? 20} MiB). Increase MAX_UPLOAD_MB in .env and restart the app, or split the evidence.`,
-        )
-        return
-      }
-      if (!input.text && input.sizeBytes === 0) {
-        setScanError('The selected file is empty. Choose a HAR, log or text file with content.')
-        return
-      }
-      if (input.text.includes('\u0000')) {
-        setScanError('The selected file appears to be binary. ai-gag scans text, HAR, JSON and log evidence.')
-        return
-      }
-      const loaded: LoadedFile = {
-        uploadId: randomUUID(),
-        fileName: input.fileName || 'evidence.txt',
-        text: input.text,
-        binary: null,
-        sourceKind: 'text',
-        sizeBytes: new TextEncoder().encode(input.text).byteLength,
-        source: input.source,
-        mimeType: input.mimeType,
-        lastModified: input.lastModified,
-      }
-      setFile(loaded)
-      setScanState(null)
-      setManual(null)
-      setScanError(null)
-      setAnswerError(null)
-      setQuestion('')
-      setApproval(false)
-      setLastAudit(null)
-      setActiveSessionId(null)
-      setChatMessages([])
-      void performScan(loaded, policyUi, activeProject)
-    },
-    [activeProject, config?.maxUploadMb, performScan, policyUi],
-  )
+  const resetConversationForEvidence = useCallback(() => {
+    setAnswerError(null)
+    setQuestion('')
+    setApproval(false)
+    setLastAudit(null)
+    setActiveSessionId(null)
+    setChatMessages([])
+    setReviewOpen(false)
+  }, [])
 
-  const handleLoadBinary = useCallback(
-    (input: {
-      fileName: string
-      buffer: ArrayBuffer
-      sizeBytes: number
-      source: UploadSource
-      mimeType: string | null
-      lastModified: number | null
-    }) => {
+  const handleLoadInputs = useCallback(
+    (inputs: EvidenceUploadInput[]) => {
+      if (inputs.length === 0) return
       const maxBytes = (config?.maxUploadMb ?? 20) * 1024 * 1024
-      if (input.sizeBytes > maxBytes) {
-        setScanError(
-          `File is ${formatNumber(Math.ceil(input.sizeBytes / (1024 * 1024)))} MiB, above MAX_UPLOAD_MB (${config?.maxUploadMb ?? 20} MiB). Increase MAX_UPLOAD_MB in .env and restart the app.`,
-        )
+      const slots = MAX_EVIDENCE_FILES - files.length
+      if (slots <= 0) {
+        setUploadError(`At most ${MAX_EVIDENCE_FILES} evidence files can be combined in one analysis. Remove a file or clear all first.`)
         return
       }
-      if (input.buffer.byteLength === 0) {
-        setScanError('The selected binary file is empty.')
+      const errors: string[] = []
+      const additions: LoadedFile[] = []
+      for (const input of inputs) {
+        if (additions.length >= slots) {
+          errors.push(`Only the first ${slots} file${slots === 1 ? '' : 's'} could be added (limit ${MAX_EVIDENCE_FILES} files per bundle).`)
+          break
+        }
+        const fileName = input.fileName || (input.kind === 'binary' ? 'binary.bin' : 'evidence.txt')
+        if (input.sizeBytes > maxBytes) {
+          errors.push(
+            `${fileName} is ${formatNumber(Math.ceil(input.sizeBytes / (1024 * 1024)))} MiB, above MAX_UPLOAD_MB (${config?.maxUploadMb ?? 20} MiB). Increase MAX_UPLOAD_MB in .env and restart the app, or split the evidence.`,
+          )
+          continue
+        }
+        if (input.kind === 'binary') {
+          if (input.buffer.byteLength === 0) {
+            errors.push(`${fileName} is empty. Choose a binary file with content.`)
+            continue
+          }
+          const ordinal = nextFileOrdinalRef.current
+          nextFileOrdinalRef.current += 1
+          additions.push({
+            uploadId: randomUUID(),
+            fileName,
+            text: '',
+            binary: input.buffer,
+            sourceKind: 'binary',
+            placeholderPrefix: placeholderPrefixForOrdinal(ordinal),
+            sizeBytes: input.buffer.byteLength,
+            source: input.source,
+            mimeType: input.mimeType,
+            lastModified: input.lastModified,
+          })
+        } else {
+          if (!input.text && input.sizeBytes === 0) {
+            errors.push(`${fileName} is empty. Choose a HAR, log or text file with content.`)
+            continue
+          }
+          if (input.text.includes('\u0000')) {
+            errors.push(`${fileName} appears to be binary. Use a supported binary extension (EXE/COM/DLL) or provide text evidence.`)
+            continue
+          }
+          const ordinal = nextFileOrdinalRef.current
+          nextFileOrdinalRef.current += 1
+          additions.push({
+            uploadId: randomUUID(),
+            fileName,
+            text: input.text,
+            binary: null,
+            sourceKind: 'text',
+            placeholderPrefix: placeholderPrefixForOrdinal(ordinal),
+            sizeBytes: new TextEncoder().encode(input.text).byteLength,
+            source: input.source,
+            mimeType: input.mimeType,
+            lastModified: input.lastModified,
+          })
+        }
+      }
+      if (additions.length === 0) {
+        setUploadError(errors.join(' ') || 'No files were added.')
         return
       }
-      const loaded: LoadedFile = {
-        uploadId: randomUUID(),
-        fileName: input.fileName || 'binary.bin',
-        text: '',
-        binary: input.buffer,
-        sourceKind: 'binary',
-        sizeBytes: input.buffer.byteLength,
-        source: input.source,
-        mimeType: input.mimeType,
-        lastModified: input.lastModified,
-      }
-      setFile(loaded)
-      setScanState(null)
-      setManual(null)
-      setScanError(null)
-      setAnswerError(null)
-      setQuestion('')
-      setApproval(false)
-      setLastAudit(null)
-      setActiveSessionId(null)
-      setChatMessages([])
-      void performScan(loaded, policyUi, activeProject)
+      setUploadError(errors.length > 0 ? errors.join(' ') : null)
+      const newStates: Record<string, FileUiState> = {}
+      for (const added of additions) newStates[added.uploadId] = createFileUiState()
+      setFiles((previous) => [...previous, ...additions])
+      setFileStates((previous) => ({ ...previous, ...newStates }))
+      setActiveFileId(additions[0]!.uploadId)
+      resetConversationForEvidence()
+      for (const added of additions) void performScan(added, policyUi, activeProject)
     },
-    [activeProject, config?.maxUploadMb, performScan, policyUi],
+    [activeProject, config?.maxUploadMb, files.length, performScan, policyUi, resetConversationForEvidence],
   )
 
   useEffect(() => {
@@ -353,36 +425,18 @@ export default function App() {
     demoLoadedRef.current = true
     const fixture = DEMO_FILES[0]
     if (!fixture) return
-    handleLoadText({
-      fileName: fixture.fileName,
-      text: fixture.content,
-      sizeBytes: new TextEncoder().encode(fixture.content).byteLength,
-      source: 'demo',
-      mimeType: 'application/json',
-      lastModified: null,
-    })
-  }, [config, handleLoadText])
-
-  useEffect(() => {
-    if (!scanState?.result.scanId) return
-    const token = redactionTokenRef.current + 1
-    redactionTokenRef.current = token
-    setRedactionLoading(true)
-    void workerRedact({ scanId: scanState.result.scanId, decisions: scanState.decisions })
-      .then((result) => {
-        if (redactionTokenRef.current !== token) return
-        setScanState((previous) =>
-          previous && previous.result.scanId === result.scanId ? { ...previous, redaction: result } : previous,
-        )
-      })
-      .catch((error: unknown) => {
-        if (redactionTokenRef.current !== token) return
-        setScanError(error instanceof Error ? error.message : 'Could not build the redacted preview.')
-      })
-      .finally(() => {
-        if (redactionTokenRef.current === token) setRedactionLoading(false)
-      })
-  }, [scanState?.result.scanId, scanState?.decisions, workerRedact])
+    handleLoadInputs([
+      {
+        kind: 'text',
+        fileName: fixture.fileName,
+        text: fixture.content,
+        sizeBytes: new TextEncoder().encode(fixture.content).byteLength,
+        source: 'demo',
+        mimeType: 'application/json',
+        lastModified: null,
+      },
+    ])
+  }, [config, handleLoadInputs])
 
   const addAllowlistForFindings = useCallback(
     (items: Array<{ ruleId: string; valueHash: string; label: string }>, project: Project): Project => {
@@ -415,12 +469,34 @@ export default function App() {
     })
   }, [])
 
+  const evidenceEntries = useMemo(
+    () =>
+      files.map((item) => {
+        const state = fileStates[item.uploadId] ?? createFileUiState()
+        const effectiveForFile = state.scanState ? computeEffectiveOutput(state.scanState, state.manual) : null
+        const counts = countFindingsState(state.scanState)
+        return { file: item, state, effective: effectiveForFile, ...counts }
+      }),
+    [files, fileStates],
+  )
+
+  const activeEntry =
+    evidenceEntries.find((entry) => entry.file.uploadId === activeFileId) ?? evidenceEntries[0] ?? null
+  const activeFile = activeEntry?.file ?? null
+  const activeState = activeEntry?.state ?? null
+  const scanState = activeState?.scanState ?? null
+  const redactionLoading = activeState?.redactionLoading ?? false
+  const manual = activeState?.manual ?? null
+  const effective = activeEntry?.effective ?? null
+  const highPending = activeEntry?.highPending ?? 0
+  const locked = highPending > 0
+  const multiFile = files.length > 1
+
   const handleDecide = useCallback(
     (ids: string[], decision: FindingDecision) => {
-      if (ids.length === 0) return
+      if (ids.length === 0 || !activeFile || !scanState) return
       const idSet = new Set(ids)
-      const selectedFindings =
-        scanState?.result.findings.filter((finding) => idSet.has(finding.id)) ?? []
+      const selectedFindings = scanState.result.findings.filter((finding) => idSet.has(finding.id))
       let targetIds = ids
       let allowlistItems: Array<{ ruleId: string; valueHash: string; label: string }> = []
       if (decision === 'false-positive') {
@@ -440,13 +516,15 @@ export default function App() {
           label: finding.label,
         }))
       }
-      setScanState((previous) => {
-        if (!previous) return previous
-        const nextDecisions = { ...previous.decisions }
-        for (const id of targetIds) nextDecisions[id] = decision
-        return { ...previous, decisions: nextDecisions }
-      })
+      const nextDecisions = { ...scanState.decisions }
+      for (const id of targetIds) nextDecisions[id] = decision
+      updateFileState(activeFile.uploadId, (current) =>
+        current.scanState && current.scanState.result.scanId === scanState.result.scanId
+          ? { ...current, scanState: { ...current.scanState, decisions: nextDecisions } }
+          : current,
+      )
       setApproval(false)
+      void redactFile(activeFile.uploadId, scanState.result.scanId, nextDecisions)
       if (decision === 'false-positive' && allowlistItems.length > 0) {
         const nextProject = addAllowlistForFindings(allowlistItems, activeProject)
         if (nextProject !== activeProject) {
@@ -455,23 +533,63 @@ export default function App() {
         }
       }
     },
-    [activeProject, addAllowlistForFindings, notify, persistProjectDirect, scanState],
+    [activeFile, activeProject, addAllowlistForFindings, notify, persistProjectDirect, redactFile, scanState, updateFileState],
   )
+
+  const rescanAllFiles = useCallback(
+    (nextPolicyUi: PolicyUi, nextProject: Project) => {
+      for (const item of files) {
+        const prior = fileStates[item.uploadId]?.scanState?.decisions
+        void performScan(item, nextPolicyUi, nextProject, prior)
+      }
+    },
+    [fileStates, files, performScan],
+  )
+
+  const handleRedactAllHigh = useCallback(() => {
+    if (files.length === 0) return
+    let changed = 0
+    for (const item of files) {
+      const state = fileStates[item.uploadId]
+      if (!state?.scanState) continue
+      const nextDecisions = { ...state.scanState.decisions }
+      let fileChanged = false
+      for (const finding of state.scanState.result.findings) {
+        const decision = nextDecisions[finding.id] ?? 'unreviewed'
+        if (isResolvedForSend(finding, decision)) continue
+        nextDecisions[finding.id] = 'redact'
+        fileChanged = true
+      }
+      if (!fileChanged) continue
+      changed += 1
+      const scanId = state.scanState.result.scanId
+      updateFileState(item.uploadId, (current) =>
+        current.scanState && current.scanState.result.scanId === scanId
+          ? { ...current, scanState: { ...current.scanState, decisions: nextDecisions } }
+          : current,
+      )
+      void redactFile(item.uploadId, scanId, nextDecisions)
+    }
+    if (changed > 0) {
+      setApproval(false)
+      notify(`Redacted unresolved blocking findings in ${changed} file${changed === 1 ? '' : 's'}.`)
+    }
+  }, [fileStates, files, notify, redactFile, updateFileState])
 
   const handlePolicyChange = useCallback(
     (next: PolicyUi) => {
       setPolicyUi(next)
-      if (file) void performScan(file, next, activeProject, scanState?.decisions)
+      rescanAllFiles(next, activeProject)
     },
-    [activeProject, file, performScan, scanState?.decisions],
+    [activeProject, rescanAllFiles],
   )
 
   const handleProjectChange = useCallback(
     (nextProject: Project) => {
       persistProjectDirect(nextProject)
-      if (file) void performScan(file, policyUi, nextProject, scanState?.decisions)
+      rescanAllFiles(policyUi, nextProject)
     },
-    [file, performScan, persistProjectDirect, policyUi, scanState?.decisions],
+    [persistProjectDirect, policyUi, rescanAllFiles],
   )
 
   const handleSelectProject = useCallback(
@@ -481,9 +599,9 @@ export default function App() {
       const next = { ...projectsState, activeId: id }
       setProjectsState(next)
       saveProjects(next)
-      if (file) void performScan(file, policyUi, project, scanState?.decisions)
+      rescanAllFiles(policyUi, project)
     },
-    [file, performScan, policyUi, projectsState, scanState?.decisions],
+    [policyUi, projectsState, rescanAllFiles],
   )
 
   const handleCreateProject = useCallback(
@@ -492,130 +610,64 @@ export default function App() {
       const next = { ...projectsState, activeId: project.id, projects: [...projectsState.projects, project] }
       setProjectsState(next)
       saveProjects(next)
-      if (file) void performScan(file, policyUi, project, scanState?.decisions)
+      rescanAllFiles(policyUi, project)
       notify(`Created project "${project.name}".`)
     },
-    [file, notify, performScan, policyUi, projectsState, scanState?.decisions],
+    [notify, policyUi, projectsState, rescanAllFiles],
   )
 
-  const effective = useMemo<EffectiveOutput | null>(() => {
-    const baseRedaction = scanState?.redaction ?? null
-    if (!baseRedaction) return null
-    if (manual) {
-      if (!manual.dirty && !manual.rescan) {
-        if (baseRedaction.remainingHighConfidence > 0 || baseRedaction.unresolvedReview > 0) return null
-        return {
-          sanitized: baseRedaction.sanitized,
-          sha256: baseRedaction.sanitizedSha256,
-          audit: baseRedaction.audit,
-          allowlistHashes: baseRedaction.allowlistHashes,
-          remainingHighConfidence: baseRedaction.remainingHighConfidence,
-          unresolvedReview: baseRedaction.unresolvedReview,
-          preview: baseRedaction.preview,
-          manualEditsRescanned: baseRedaction.audit.manualEditsRescanned,
-        }
-      }
-      if (manual.dirty || manual.validating || manual.error || !manual.rescan?.redaction) return null
-      const rescanRedaction = manual.rescan.redaction
-      if (rescanRedaction.remainingHighConfidence > 0 || rescanRedaction.unresolvedReview > 0) return null
-      const audit = mergeRescanAudit(baseRedaction.audit, rescanRedaction.audit)
-      const previewBase = baseRedaction.preview
-      const sanitizedPreview = rescanRedaction.preview.sanitized
-      const diff = buildSideBySideDiff(previewBase.originalMasked, sanitizedPreview)
-      return {
-        sanitized: rescanRedaction.sanitized,
-        sha256: rescanRedaction.sanitizedSha256,
-        audit,
-        allowlistHashes: [...new Set([...baseRedaction.allowlistHashes, ...rescanRedaction.allowlistHashes])],
-        remainingHighConfidence: 0,
-        unresolvedReview: 0,
-        preview: {
-          originalMasked: previewBase.originalMasked,
-          sanitized: sanitizedPreview,
-          truncated: previewBase.truncated || rescanRedaction.preview.truncated,
-          diff: diff.rows,
-          totalLines: rescanRedaction.sanitizedLines,
-        },
-        manualEditsRescanned: true,
-      }
-    }
-    if (baseRedaction.remainingHighConfidence > 0 || baseRedaction.unresolvedReview > 0) return null
-    return {
-      sanitized: baseRedaction.sanitized,
-      sha256: baseRedaction.sanitizedSha256,
-      audit: baseRedaction.audit,
-      allowlistHashes: baseRedaction.allowlistHashes,
-      remainingHighConfidence: baseRedaction.remainingHighConfidence,
-      unresolvedReview: baseRedaction.unresolvedReview,
-      preview: baseRedaction.preview,
-      manualEditsRescanned: baseRedaction.audit.manualEditsRescanned,
-    }
-  }, [manual, scanState?.redaction])
-
-  const unreviewedHigh = useMemo(() => {
-    if (!scanState) return 0
-    return scanState.result.findings.filter(
-      (finding) =>
-        isBlockingFinding(finding) &&
-        (scanState.decisions[finding.id] ?? 'unreviewed') === 'unreviewed',
-    ).length
-  }, [scanState])
-
-  const highPending = useMemo(() => {
-    if (!scanState) return 0
-    return scanState.result.findings.filter((finding) => {
-      const decision = scanState.decisions[finding.id] ?? 'unreviewed'
-      return !isResolvedForSend(finding, decision)
-    }).length
-  }, [scanState])
-
-  const locked = highPending > 0
-
-  const updateManual = useCallback((updater: (previous: ManualEditState) => ManualEditState) => {
-    setManual((previous) => (previous ? updater(previous) : previous))
-  }, [])
+  const updateManualFor = useCallback(
+    (fileId: string, updater: (previous: ManualEditState | null) => ManualEditState | null) => {
+      updateFileState(fileId, (current) => {
+        const nextManual = updater(current.manual)
+        return nextManual === current.manual ? current : { ...current, manual: nextManual }
+      })
+    },
+    [updateFileState],
+  )
 
   const openManualEdit = useCallback(() => {
-    if (!scanState?.redaction) return
-    setManual({
-      draft: effective?.sanitized ?? scanState.redaction.sanitized,
+    if (!activeFile || !scanState?.redaction) return
+    updateManualFor(activeFile.uploadId, () => ({
+      draft: effective?.sanitized ?? scanState.redaction!.sanitized,
       dirty: false,
       validating: false,
       error: null,
       rescan: null,
-    })
-  }, [effective?.sanitized, scanState?.redaction])
+    }))
+  }, [activeFile, effective?.sanitized, scanState?.redaction, updateManualFor])
 
   const handleManualDraftChange = useCallback(
     (draft: string) => {
-      updateManual((previous) => ({
-        ...previous,
-        draft,
-        dirty: true,
-        error: null,
-      }))
+      if (!activeFile) return
+      updateManualFor(activeFile.uploadId, (previous) =>
+        previous ? { ...previous, draft, dirty: true, error: null } : previous,
+      )
       setApproval(false)
     },
-    [updateManual],
+    [activeFile, updateManualFor],
   )
 
   const validateManualEdit = useCallback(async () => {
-    if (!manual || !file || !scanState) return
+    if (!activeFile || !manual || !scanState) return
+    const fileId = activeFile.uploadId
     const draft = manual.draft
-    updateManual((previous) => ({ ...previous, validating: true, error: null }))
+    updateManualFor(fileId, (previous) => (previous ? { ...previous, validating: true, error: null } : previous))
     setApproval(false)
     const formatHint = scanState.result.format === 'har' || scanState.result.format === 'json' ? scanState.result.format : 'text'
     try {
       const result = await workerRescan({
         text: draft,
-        fileName: file.fileName,
+        fileName: activeFile.fileName,
         policy: buildScanPolicy(policyUi, activeProject),
         formatHint,
+        documentId: `${fileId}:manual`,
+        ...(activeFile.placeholderPrefix ? { placeholderPrefix: activeFile.placeholderPrefix } : {}),
       })
       const decisions: Record<string, FindingDecision> = {}
       for (const finding of result.findings) decisions[finding.id] = 'redact'
       const redaction = await workerRedact({ scanId: result.scanId, decisions, manualEditsRescanned: true })
-      setManual((previous) =>
+      updateManualFor(fileId, (previous) =>
         previous
           ? {
               ...previous,
@@ -633,23 +685,19 @@ export default function App() {
         notify('Manual edit re-scanned clean.')
       }
     } catch (error) {
-      setManual((previous) =>
+      updateManualFor(fileId, (previous) =>
         previous
-          ? {
-              ...previous,
-              validating: false,
-              error: error instanceof Error ? error.message : 'Re-scan failed.',
-            }
+          ? { ...previous, validating: false, error: error instanceof Error ? error.message : 'Re-scan failed.' }
           : previous,
       )
     }
-  }, [activeProject, file, manual, notify, policyUi, scanState, updateManual, workerRedact, workerRescan])
+  }, [activeFile, activeProject, manual, notify, policyUi, scanState, updateManualFor, workerRedact, workerRescan])
 
   const recomputeManualRescan = useCallback(
-    async (decisions: Record<string, FindingDecision>, scanId: string) => {
+    async (fileId: string, decisions: Record<string, FindingDecision>, scanId: string) => {
       try {
         const redaction = await workerRedact({ scanId, decisions, manualEditsRescanned: true })
-        setManual((previous) =>
+        updateManualFor(fileId, (previous) =>
           previous && previous.rescan
             ? {
                 ...previous,
@@ -660,29 +708,28 @@ export default function App() {
             : previous,
         )
       } catch (error) {
-        setManual((previous) =>
+        updateManualFor(fileId, (previous) =>
           previous && previous.rescan
             ? { ...previous, rescan: { ...previous.rescan, error: error instanceof Error ? error.message : 'Re-scan failed.' } }
             : previous,
         )
       }
     },
-    [workerRedact],
+    [updateManualFor, workerRedact],
   )
 
   const handleManualFindingDecide = useCallback(
     (id: string, decision: FindingDecision) => {
-      if (!manual?.rescan) return
+      if (!activeFile || !manual?.rescan) return
+      const fileId = activeFile.uploadId
       const finding = manual.rescan.result.findings.find((item) => item.id === id)
       if (decision === 'false-positive' && finding && !isAllowlistableFinding(finding)) {
         notify('Core secret rules cannot be allowlisted for model egress; redact this finding instead.')
         return
       }
       const decisions = { ...manual.rescan.decisions, [id]: decision }
-      updateManual((previous) =>
-        previous && previous.rescan
-          ? { ...previous, rescan: { ...previous.rescan, decisions } }
-          : previous,
+      updateManualFor(fileId, (previous) =>
+        previous && previous.rescan ? { ...previous, rescan: { ...previous.rescan, decisions } } : previous,
       )
       if (decision === 'false-positive' && finding) {
         const nextProject = addAllowlistForFindings(
@@ -691,24 +738,68 @@ export default function App() {
         )
         if (nextProject !== activeProject) persistProjectDirect(nextProject)
       }
-      void recomputeManualRescan(decisions, manual.rescan.scanId)
+      void recomputeManualRescan(fileId, decisions, manual.rescan.scanId)
     },
-    [activeProject, addAllowlistForFindings, manual?.rescan, notify, persistProjectDirect, recomputeManualRescan, updateManual],
+    [activeFile, activeProject, addAllowlistForFindings, manual?.rescan, notify, persistProjectDirect, recomputeManualRescan, updateManualFor],
   )
 
   const handleManualRedactHigh = useCallback(() => {
-    if (!manual?.rescan) return
+    if (!activeFile || !manual?.rescan) return
+    const fileId = activeFile.uploadId
     const decisions = { ...manual.rescan.decisions }
     for (const finding of manual.rescan.result.findings) {
       if (isBlockingFinding(finding)) decisions[finding.id] = 'redact'
     }
-    updateManual((previous) =>
-      previous && previous.rescan
-        ? { ...previous, rescan: { ...previous.rescan, decisions } }
-        : previous,
+    updateManualFor(fileId, (previous) =>
+      previous && previous.rescan ? { ...previous, rescan: { ...previous.rescan, decisions } } : previous,
     )
-    void recomputeManualRescan(decisions, manual.rescan.scanId)
-  }, [manual?.rescan, recomputeManualRescan, updateManual])
+    void recomputeManualRescan(fileId, decisions, manual.rescan.scanId)
+  }, [activeFile, manual?.rescan, recomputeManualRescan, updateManualFor])
+
+  const bundleInputs = useMemo<BundleFileInput[] | null>(() => {
+    if (!multiFile) return null
+    const inputs: BundleFileInput[] = []
+    for (const entry of evidenceEntries) {
+      if (entry.state.scanning || entry.state.scanError) return null
+      if (!entry.state.scanState || !entry.effective) return null
+      inputs.push({
+        fileName: entry.file.fileName,
+        format: entry.state.scanState.result.format,
+        sourceKind: entry.file.sourceKind,
+        binaryLabel: entry.state.scanState.result.meta.binary?.label ?? null,
+        effective: entry.effective,
+      })
+    }
+    return inputs
+  }, [evidenceEntries, multiFile])
+
+  useEffect(() => {
+    const token = bundleTokenRef.current + 1
+    bundleTokenRef.current = token
+    if (!multiFile || !bundleInputs || bundleInputs.length !== files.length) {
+      setBundle(null)
+      setBundleBuilding(false)
+      setBundleError(null)
+      return
+    }
+    setBundle(null)
+    setBundleBuilding(true)
+    setBundleError(null)
+    void buildEvidenceBundle(bundleInputs)
+      .then((result) => {
+        if (bundleTokenRef.current !== token) return
+        setBundle(result)
+        setBundleBuilding(false)
+      })
+      .catch((error: unknown) => {
+        if (bundleTokenRef.current !== token) return
+        setBundle(null)
+        setBundleError(error instanceof Error ? error.message : 'Could not build the combined evidence bundle.')
+        setBundleBuilding(false)
+      })
+  }, [bundleInputs, files.length, multiFile])
+
+  const outbound: EffectiveOutput | null = multiFile ? bundle : effective
 
   useEffect(() => {
     if (askingSince === null) return
@@ -720,39 +811,80 @@ export default function App() {
 
   useEffect(() => {
     setApproval(false)
-  }, [effective?.sha256, question, selectedModel, activeSessionId])
+  }, [outbound?.sha256, question, selectedModel, activeSessionId])
 
   const selectedModelInfo = models.find((model) => model.id === selectedModel) ?? null
+
+  const totalUnreviewedHigh = evidenceEntries.reduce((total, entry) => total + entry.unreviewedHigh, 0)
+  const totalHighPending = evidenceEntries.reduce((total, entry) => total + entry.highPending, 0)
+  const anyScanning = evidenceEntries.some((entry) => entry.state.scanning)
+  const failedFiles = evidenceEntries.filter((entry) => entry.state.scanError)
+  const anyManualDirty = evidenceEntries.some((entry) => entry.state.manual?.dirty === true)
+  const anyManualValidating = evidenceEntries.some((entry) => entry.state.manual?.validating === true)
+  const anyPostEditBlocked = evidenceEntries.some(
+    (entry) =>
+      entry.state.manual?.rescan?.redaction &&
+      (entry.state.manual.rescan.redaction.remainingHighConfidence > 0 || entry.state.manual.rescan.redaction.unresolvedReview > 0),
+  )
+  const anyStaleManual = evidenceEntries.some(
+    (entry) =>
+      entry.state.manual &&
+      !entry.state.manual.rescan &&
+      entry.state.manual.draft !== (entry.state.scanState?.redaction?.sanitized ?? ''),
+  )
 
   const blockers: string[] = []
   if (!config) blockers.push('Loading app configuration…')
   else if (config.aiMode === 'disabled') blockers.push(config.reason ?? 'AI sending is disabled on this deployment.')
   if (!selectedModelInfo) blockers.push('Choose a model from the catalog.')
-  if (!file || !scanState) blockers.push('Load an evidence file and wait for the local scan.')
-  if (scanning) blockers.push('Wait for the local scan to finish.')
-  if (unreviewedHigh > 0) blockers.push(`Review ${unreviewedHigh} unreviewed blocking finding${unreviewedHigh === 1 ? '' : 's'}.`)
-  else if (highPending > 0) blockers.push('Blocking high-confidence findings must be redacted; false-positive allowlists cannot bypass core secret rules.')
-  if (redactionLoading && !effective) blockers.push('Building the sanitized preview and audit…')
-  if (manual) {
-    if (manual.dirty) blockers.push('Validate and re-scan your manual edit before sending.')
-    else if (manual.validating) blockers.push('Wait for the manual edit re-scan to finish.')
-    else if (manual.rescan?.redaction && (manual.rescan.redaction.remainingHighConfidence > 0 || manual.rescan.redaction.unresolvedReview > 0)) {
-      blockers.push('Resolve the post-edit findings before sending.')
-    } else if (!manual.rescan && manual.draft !== (scanState?.redaction?.sanitized ?? '')) {
-      blockers.push('Re-scan the edited output before sending.')
+  if (files.length === 0) blockers.push('Load at least one evidence file and wait for the local scan.')
+  if (anyScanning) blockers.push('Wait for all local scans to finish.')
+  if (failedFiles.length > 0) {
+    blockers.push(`Resolve local scan errors in ${failedFiles.map((entry) => entry.file.fileName).join(', ')}.`)
+  }
+  if (totalUnreviewedHigh > 0) {
+    blockers.push(
+      `Review ${totalUnreviewedHigh} unreviewed blocking finding${totalUnreviewedHigh === 1 ? '' : 's'}${multiFile ? ' across all loaded files' : ''}.`,
+    )
+  } else if (totalHighPending > 0) {
+    blockers.push('Blocking high-confidence findings must be redacted; false-positive allowlists cannot bypass core secret rules.')
+  }
+  if (evidenceEntries.some((entry) => entry.state.redactionLoading && !entry.effective)) {
+    blockers.push('Building the sanitized preview and audit…')
+  }
+  if (anyManualDirty) blockers.push('Validate and re-scan manual edits before sending.')
+  if (anyManualValidating) blockers.push('Wait for the manual edit re-scans to finish.')
+  if (anyPostEditBlocked) blockers.push('Resolve the post-edit findings before sending.')
+  if (anyStaleManual) blockers.push('Re-scan the edited output before sending.')
+  const maxAttachmentBytes = (config?.maxAttachmentMb ?? 20) * 1024 * 1024
+  if (multiFile) {
+    if (bundleBuilding && !bundle) blockers.push('Building combined sanitized evidence bundle…')
+    if (bundleError) blockers.push(`Could not build the combined evidence bundle: ${bundleError}`)
+    if (bundle && bundle.audit.sanitizedBytes > maxAttachmentBytes) {
+      blockers.push(
+        `Combined sanitized bundle is ${formatBytes(bundle.audit.sanitizedBytes)}, above the ${config?.maxAttachmentMb ?? 20} MiB OpenCode attachment limit. Remove a file or trim evidence before sending.`,
+      )
     }
   }
-  if (!effective) blockers.push('The sanitized payload is not ready yet.')
+  if (!outbound && !(multiFile && (bundleBuilding || bundleError)) && files.length > 0 && !anyScanning && failedFiles.length === 0) {
+    blockers.push(multiFile ? 'The combined sanitized evidence bundle is not ready yet.' : 'The sanitized payload is not ready yet.')
+  }
   if (!question.trim()) blockers.push('Enter a question for the model.')
   if (!approval) blockers.push('Tick the explicit approval checkbox.')
   if (asking) blockers.push('Waiting for the previous answer.')
   const canSend = blockers.length === 0
 
   const handleSend = useCallback(async () => {
-    if (!canSend || !effective || !file || !config || !scanState) return
+    const output = multiFile ? bundle : effective
+    const singleFile = multiFile ? null : activeFile
+    if (!canSend || !output || !config) return
+    if (!multiFile && (!singleFile || !scanState)) return
     const policy = buildScanPolicy(policyUi, activeProject)
     const allowlistHashes = [
-      ...new Set([...effective.allowlistHashes, ...activeProject.allowlist.map((entry) => entry.valueHash)]),
+      ...new Set([
+        ...evidenceEntries.flatMap((entry) => entry.effective?.allowlistHashes ?? []),
+        ...activeProject.allowlist.map((entry) => entry.valueHash),
+      ]),
     ]
     const userQuestion = question.trim()
     const basePayload: AiRequestPayload = {
@@ -760,8 +892,8 @@ export default function App() {
       model: selectedModel,
       project: activeProject.name,
       sessionId: activeSessionId,
-      fileName: file.fileName,
-      format: scanState.result.format,
+      fileName: multiFile ? output.audit.fileName : (singleFile?.fileName ?? output.audit.fileName),
+      format: multiFile ? 'text' : (scanState?.result.format ?? 'text'),
       approval: {
         approved: approval,
         approvedAt: new Date().toISOString(),
@@ -773,17 +905,18 @@ export default function App() {
       // Demo requests never carry file content, hashes, custom regex patterns or
       // allowlist hashes — only the user-authored question and summary metadata.
       const demoAudit: AuditSummary = {
-        ...effective.audit,
+        ...output.audit,
         originalBytes: 0,
         sanitizedBytes: 0,
         originalSha256: '',
         sanitizedSha256: '',
         policy: {
-          ...effective.audit.policy,
+          ...output.audit.policy,
           customRules: [],
           allowlistCount: activeProject.allowlist.length,
         },
       }
+      delete demoAudit.bundle
       payload = {
         ...basePayload,
         policy: {
@@ -798,10 +931,10 @@ export default function App() {
     } else {
       payload = {
         ...basePayload,
-        content: effective.sanitized,
-        sha256: effective.sha256,
-        originalSha256: effective.audit.originalSha256,
-        originalBytes: effective.audit.originalBytes,
+        content: output.sanitized,
+        sha256: output.sha256,
+        originalSha256: output.audit.originalSha256,
+        originalBytes: output.audit.originalBytes,
         policy: {
           profile: policy.profile,
           pii: policy.pii,
@@ -810,7 +943,7 @@ export default function App() {
           allowlistCount: allowlistHashes.length,
         },
         allowlistHashes,
-        audit: effective.audit,
+        audit: output.audit,
       }
     }
     setAsking(true)
@@ -864,13 +997,16 @@ export default function App() {
       setAskingSince(null)
     }
   }, [
+    activeFile,
     activeProject,
     activeSessionId,
     approval,
+    bundle,
     canSend,
     config,
     effective,
-    file,
+    evidenceEntries,
+    multiFile,
     policyUi,
     question,
     refreshSessions,
@@ -883,16 +1019,16 @@ export default function App() {
   }, [])
 
   const handleDownloadSanitized = useCallback(() => {
-    if (!effective || !file) return
+    if (!effective || !activeFile) return
     const binary = Boolean(scanState?.result.meta.binary)
-    const name = binary ? binaryReportDownloadName(file.fileName) : redactedDownloadName(file.fileName)
+    const name = binary ? binaryReportDownloadName(activeFile.fileName) : redactedDownloadName(activeFile.fileName)
     const mime =
       !binary && (scanState?.result.format === 'har' || scanState?.result.format === 'json')
         ? 'application/json;charset=utf-8'
         : 'text/plain;charset=utf-8'
     downloadText(name, effective.sanitized, mime)
     notify(`Downloaded ${name}`)
-  }, [effective, file, notify, scanState?.result.format, scanState?.result.meta.binary])
+  }, [activeFile, effective, notify, scanState?.result.format, scanState?.result.meta.binary])
 
   const handleCopySanitized = useCallback(async () => {
     if (!effective) return
@@ -901,10 +1037,10 @@ export default function App() {
   }, [effective, notify])
 
   const handleDownloadAudit = useCallback(() => {
-    if (!effective || !file) return
+    if (!effective || !activeFile) return
     const reportName = scanState?.result.meta.binary
-      ? binaryReportDownloadName(file.fileName)
-      : redactedDownloadName(file.fileName)
+      ? binaryReportDownloadName(activeFile.fileName)
+      : redactedDownloadName(activeFile.fileName)
     const base = reportName.replace(/\.[^.]+$/, '')
     downloadText(
       `${base}.audit.json`,
@@ -921,7 +1057,40 @@ export default function App() {
       'application/json;charset=utf-8',
     )
     notify('Downloaded audit summary (no secret values).')
-  }, [config?.appVersion, effective, file, notify, scanState?.result.meta.binary])
+  }, [activeFile, config?.appVersion, effective, notify, scanState?.result.meta.binary])
+
+  const handleCopyBundle = useCallback(async () => {
+    if (!bundle) return
+    const ok = await copyText(bundle.sanitized)
+    notify(ok ? 'Combined sanitized bundle copied to clipboard.' : 'Clipboard is unavailable in this browser context.')
+  }, [bundle, notify])
+
+  const handleDownloadBundle = useCallback(() => {
+    if (!bundle) return
+    const name = bundle.audit.fileName
+    downloadText(name, bundle.sanitized, 'text/plain;charset=utf-8')
+    notify(`Downloaded ${name}`)
+  }, [bundle, notify])
+
+  const handleDownloadBundleAudit = useCallback(() => {
+    if (!bundle) return
+    const base = bundle.audit.fileName.replace(/\.[^.]+$/, '')
+    downloadText(
+      `${base}.audit.json`,
+      JSON.stringify(
+        {
+          tool: 'ai-gag',
+          version: config?.appVersion ?? '0.1.0',
+          exportedAt: new Date().toISOString(),
+          audit: bundle.audit,
+        },
+        null,
+        2,
+      ),
+      'application/json;charset=utf-8',
+    )
+    notify('Downloaded bundle audit summary (no secret values).')
+  }, [bundle, config?.appVersion, notify])
 
   const handleCopyAnswer = useCallback(async () => {
     const last = [...chatMessages].reverse().find((message) => message.role === 'assistant' && message.content.trim())
@@ -974,6 +1143,71 @@ export default function App() {
     [activeSessionId, handleNewSession, notify, refreshSessions],
   )
 
+  const handleSelectFile = useCallback((id: string) => {
+    setActiveFileId(id)
+    setReviewOpen(false)
+  }, [])
+
+  const handleRemoveFile = useCallback(
+    (id: string) => {
+      const remaining = files.filter((item) => item.uploadId !== id)
+      const state = fileStates[id]
+      const scanIds = [state?.scanState?.result.scanId, state?.manual?.rescan?.scanId].filter(
+        (scanId): scanId is string => typeof scanId === 'string',
+      )
+      if (scanIds.length > 0) void workerDiscard(scanIds).catch(() => undefined)
+      scanTokensRef.current.delete(id)
+      redactionTokensRef.current.delete(id)
+      if (remaining.length === 0) nextFileOrdinalRef.current = 1
+      setFiles(remaining)
+      setFileStates((previous) => {
+        const next = { ...previous }
+        delete next[id]
+        return next
+      })
+      if (activeFileId === id) setActiveFileId(remaining[0]?.uploadId ?? null)
+      setUploadError(null)
+      setBundle(null)
+      setBundleBuilding(false)
+      setBundleError(null)
+      resetConversationForEvidence()
+    },
+    [activeFileId, fileStates, files, resetConversationForEvidence, workerDiscard],
+  )
+
+  const handleClearAll = useCallback(() => {
+    const scanIds: string[] = []
+    for (const item of files) {
+      const state = fileStates[item.uploadId]
+      if (state?.scanState?.result.scanId) scanIds.push(state.scanState.result.scanId)
+      if (state?.manual?.rescan?.scanId) scanIds.push(state.manual.rescan.scanId)
+      scanTokensRef.current.delete(item.uploadId)
+      redactionTokensRef.current.delete(item.uploadId)
+    }
+    if (scanIds.length > 0) void workerDiscard(scanIds).catch(() => undefined)
+    nextFileOrdinalRef.current = 1
+    setFiles([])
+    setFileStates({})
+    setActiveFileId(null)
+    setUploadError(null)
+    setBundle(null)
+    setBundleBuilding(false)
+    setBundleError(null)
+    resetConversationForEvidence()
+  }, [fileStates, files, resetConversationForEvidence, workerDiscard])
+
+  const evidenceListItems: EvidenceListItem[] = evidenceEntries.map((entry) => ({
+    file: entry.file,
+    scanResult: entry.state.scanState?.result ?? null,
+    scanning: entry.state.scanning,
+    scanProgress: entry.state.scanProgress,
+    scanError: entry.state.scanError,
+    redactionLoading: entry.state.redactionLoading,
+    manualDirty: entry.state.manual?.dirty === true || entry.state.manual?.validating === true,
+    unreviewedHigh: entry.unreviewedHigh,
+    highPending: entry.highPending,
+  }))
+
   const mode = config?.aiMode ?? 'disabled'
 
   return (
@@ -1018,24 +1252,18 @@ export default function App() {
 
           <UploadPanel
             config={config}
-            file={file}
-            scanResult={scanState?.result ?? null}
-            scanning={scanning}
-            progress={scanProgress}
-            scanError={scanError}
-            onLoadText={handleLoadText}
-            onLoadBinary={handleLoadBinary}
-            onClear={() => {
-              setFile(null)
-              setScanState(null)
-              setManual(null)
-              setScanError(null)
-              setApproval(false)
-              handleNewSession()
-            }}
+            items={evidenceListItems}
+            activeFileId={activeEntry?.file.uploadId ?? null}
+            maxFiles={MAX_EVIDENCE_FILES}
+            uploadError={uploadError}
+            onLoadInputs={handleLoadInputs}
+            onSelectFile={handleSelectFile}
+            onRemoveFile={handleRemoveFile}
+            onClearAll={handleClearAll}
+            onRedactAllHigh={handleRedactAllHigh}
           />
 
-          {scanState ? (
+          {files.length > 0 ? (
             <PolicyPanel
               policy={policyUi}
               onPolicyChange={handlePolicyChange}
@@ -1046,6 +1274,7 @@ export default function App() {
 
           {scanState ? (
             <FindingsPanel
+              fileName={activeFile?.fileName ?? null}
               result={scanState.result}
               decisions={scanState.decisions}
               onDecide={handleDecide}
@@ -1055,7 +1284,7 @@ export default function App() {
 
           {scanState ? (
             <PreviewPanel
-              fileName={file?.fileName ?? scanState.result.meta.fileName}
+              fileName={activeFile?.fileName ?? scanState.result.meta.fileName}
               binaryInfo={scanState.result.meta.binary ?? null}
               locked={locked}
               unreviewedHigh={highPending}
@@ -1063,7 +1292,7 @@ export default function App() {
               effective={effective}
               fallbackPreview={scanState.redaction?.preview ?? null}
               manual={manual}
-              manualValidateDisabled={!file || manual?.draft === scanState.redaction?.sanitized}
+              manualValidateDisabled={!activeFile || manual?.draft === scanState.redaction?.sanitized}
               downloadDisabledReason={
                 !effective
                   ? locked
@@ -1080,12 +1309,24 @@ export default function App() {
               onManualFindingDecide={handleManualFindingDecide}
               onManualRedactHigh={handleManualRedactHigh}
               onCancelManual={() => {
-                setManual(null)
+                if (activeFile) updateManualFor(activeFile.uploadId, () => null)
                 setApproval(false)
               }}
               onDownloadSanitized={handleDownloadSanitized}
               onCopySanitized={() => void handleCopySanitized()}
               onDownloadAudit={handleDownloadAudit}
+            />
+          ) : null}
+
+          {multiFile ? (
+            <BundlePanel
+              bundle={bundle}
+              building={bundleBuilding}
+              error={bundleError}
+              fileCount={files.length}
+              onCopy={() => void handleCopyBundle()}
+              onDownload={handleDownloadBundle}
+              onDownloadAudit={handleDownloadBundleAudit}
             />
           ) : null}
 
@@ -1104,8 +1345,9 @@ export default function App() {
             answerError={answerError}
             blockers={blockers}
             canSend={canSend}
-            effective={effective}
+            effective={outbound}
             activeSessionId={activeSessionId}
+            fileCount={files.length}
             onCopyAnswer={() => void handleCopyAnswer()}
           />
           {chatLoading ? <div className="muted small loading-history">Loading session history…</div> : null}
@@ -1148,6 +1390,7 @@ export default function App() {
 
       <ReviewModal
         open={reviewOpen}
+        fileName={activeFile?.fileName ?? null}
         result={scanState?.result ?? null}
         decisions={scanState?.decisions ?? {}}
         onDecide={handleDecide}
