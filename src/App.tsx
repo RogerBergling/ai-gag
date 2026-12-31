@@ -28,7 +28,7 @@ import {
   isBlockingFinding,
   isResolvedForSend,
 } from './lib/security/policy.ts'
-import type { AuditSummary, FindingDecision, ScanPolicy } from './lib/security/types.ts'
+import type { AuditSummary, FindingDecision, PublicFinding, ScanPolicy } from './lib/security/types.ts'
 import { binaryReportDownloadName, redactedDownloadName } from './lib/security/filenames.ts'
 import { randomUUID } from './lib/security/random.ts'
 import { useScanWorker } from './hooks/useScanWorker.ts'
@@ -59,6 +59,26 @@ interface FileUiState {
   redactionLoading: boolean
   manual: ManualEditState | null
 }
+
+interface QuestionCheckState {
+  source: string
+  fingerprint: string
+  status: 'ready' | 'error'
+  sanitized: string
+  findings: PublicFinding[]
+  error: string | null
+}
+
+const EMPTY_QUESTION_CHECK: QuestionCheckState = {
+  source: '',
+  fingerprint: '',
+  status: 'ready',
+  sanitized: '',
+  findings: [],
+  error: null,
+}
+
+const APPROVAL_STORAGE_KEY = 'ai-gag.approved-model'
 
 function createFileUiState(): FileUiState {
   return {
@@ -120,7 +140,28 @@ export default function App() {
   const [reviewOpen, setReviewOpen] = useState(false)
 
   const [question, setQuestion] = useState('')
-  const [approval, setApproval] = useState(false)
+  const [questionCheck, setQuestionCheck] = useState<QuestionCheckState>(EMPTY_QUESTION_CHECK)
+  const [approvedModel, setApprovedModel] = useState<string | null>(() => {
+    try {
+      return window.sessionStorage.getItem(APPROVAL_STORAGE_KEY)
+    } catch {
+      return null
+    }
+  })
+  const approval = approvedModel !== null && approvedModel === selectedModel
+  const setApproval = useCallback(
+    (approved: boolean) => {
+      const next = approved ? selectedModel : null
+      setApprovedModel(next)
+      try {
+        if (next) window.sessionStorage.setItem(APPROVAL_STORAGE_KEY, next)
+        else window.sessionStorage.removeItem(APPROVAL_STORAGE_KEY)
+      } catch {
+        // sessionStorage can be unavailable in hardened/private browser contexts.
+      }
+    },
+    [selectedModel],
+  )
   const [asking, setAsking] = useState(false)
   const [askingSince, setAskingSince] = useState<number | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -139,6 +180,7 @@ export default function App() {
   const nextFileOrdinalRef = useRef(1)
   const scanTokensRef = useRef(new Map<string, number>())
   const redactionTokensRef = useRef(new Map<string, number>())
+  const questionScanTokenRef = useRef(0)
   const bundleTokenRef = useRef(0)
   const demoLoadedRef = useRef(false)
   const askAbortRef = useRef<AbortController | null>(null)
@@ -278,7 +320,6 @@ export default function App() {
         scanProgress: { percent: 3, label: 'Starting local Web Worker…' },
         redactionLoading: false,
       }))
-      setApproval(false)
       try {
         const policy = buildScanPolicy(nextPolicyUi, nextProject)
         const scanInput =
@@ -331,7 +372,6 @@ export default function App() {
   const resetConversationForEvidence = useCallback(() => {
     setAnswerError(null)
     setQuestion('')
-    setApproval(false)
     setLastAudit(null)
     setActiveSessionId(null)
     setChatMessages([])
@@ -420,6 +460,55 @@ export default function App() {
     },
     [activeProject, config?.maxUploadMb, files.length, performScan, policyUi, resetConversationForEvidence],
   )
+
+  const questionPolicy = useMemo(() => buildScanPolicy(policyUi, activeProject), [activeProject, policyUi])
+  const questionPolicyFingerprint = useMemo(() => JSON.stringify(questionPolicy), [questionPolicy])
+  const trimmedQuestion = question.trim()
+
+  useEffect(() => {
+    const token = questionScanTokenRef.current + 1
+    questionScanTokenRef.current = token
+    if (!trimmedQuestion) return
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const result = await workerScan(
+            {
+              fileName: 'question.txt',
+              text: trimmedQuestion,
+              policy: questionPolicy,
+              documentId: 'question-draft',
+            },
+            { timeoutMs: 15_000 },
+          )
+          if (questionScanTokenRef.current !== token) return
+          const decisions: Record<string, FindingDecision> = {}
+          for (const finding of result.findings) decisions[finding.id] = 'redact'
+          const redaction = await workerRedact({ scanId: result.scanId, decisions })
+          if (questionScanTokenRef.current !== token) return
+          setQuestionCheck({
+            source: trimmedQuestion,
+            fingerprint: questionPolicyFingerprint,
+            status: 'ready',
+            sanitized: redaction.sanitized,
+            findings: result.findings,
+            error: null,
+          })
+        } catch (error) {
+          if (questionScanTokenRef.current !== token) return
+          setQuestionCheck({
+            source: trimmedQuestion,
+            fingerprint: questionPolicyFingerprint,
+            status: 'error',
+            sanitized: '',
+            findings: [],
+            error: error instanceof Error ? error.message : 'Could not scan the question text locally.',
+          })
+        }
+      })()
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [questionPolicy, questionPolicyFingerprint, trimmedQuestion, workerRedact, workerScan])
 
   useEffect(() => {
     if (!config?.demoMode || !config.demoAutoloadFixture || demoLoadedRef.current) return
@@ -524,7 +613,6 @@ export default function App() {
           ? { ...current, scanState: { ...current.scanState, decisions: nextDecisions } }
           : current,
       )
-      setApproval(false)
       void redactFile(activeFile.uploadId, scanState.result.scanId, nextDecisions)
       if (decision === 'false-positive' && allowlistItems.length > 0) {
         const nextProject = addAllowlistForFindings(allowlistItems, activeProject)
@@ -572,7 +660,6 @@ export default function App() {
       void redactFile(item.uploadId, scanId, nextDecisions)
     }
     if (changed > 0) {
-      setApproval(false)
       notify(`Redacted unresolved blocking findings in ${changed} file${changed === 1 ? '' : 's'}.`)
     }
   }, [fileStates, files, notify, redactFile, updateFileState])
@@ -644,7 +731,6 @@ export default function App() {
       updateManualFor(activeFile.uploadId, (previous) =>
         previous ? { ...previous, draft, dirty: true, error: null } : previous,
       )
-      setApproval(false)
     },
     [activeFile, updateManualFor],
   )
@@ -654,7 +740,6 @@ export default function App() {
     const fileId = activeFile.uploadId
     const draft = manual.draft
     updateManualFor(fileId, (previous) => (previous ? { ...previous, validating: true, error: null } : previous))
-    setApproval(false)
     const formatHint = scanState.result.format === 'har' || scanState.result.format === 'json' ? scanState.result.format : 'text'
     try {
       const result = await workerRescan({
@@ -810,9 +895,15 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [askingSince])
 
-  useEffect(() => {
-    setApproval(false)
-  }, [outbound?.sha256, question, selectedModel, activeSessionId])
+  const questionScanned =
+    trimmedQuestion.length > 0 &&
+    questionCheck.source === trimmedQuestion &&
+    questionCheck.fingerprint === questionPolicyFingerprint
+  const questionReady = questionScanned && questionCheck.status === 'ready'
+  const questionChecking = trimmedQuestion.length > 0 && !questionScanned
+  const questionCheckError = questionScanned && questionCheck.status === 'error' ? questionCheck.error : null
+  const sanitizedQuestion = questionReady ? questionCheck.sanitized : ''
+  const questionFindings = questionReady ? questionCheck.findings : []
 
   const selectedModelInfo = models.find((model) => model.id === selectedModel) ?? null
 
@@ -873,7 +964,9 @@ export default function App() {
       blockers.push(multiFile ? 'The combined sanitized evidence bundle is not ready yet.' : 'The sanitized payload is not ready yet.')
     }
   }
-  if (!question.trim()) blockers.push('Enter a question for the model.')
+  if (!trimmedQuestion) blockers.push('Enter a question for the model.')
+  else if (questionCheckError) blockers.push(`Could not check the question text for secrets: ${questionCheckError}`)
+  else if (!questionReady) blockers.push('Checking question text locally for secrets…')
   if (!approval) blockers.push('Tick the explicit approval checkbox.')
   if (asking) blockers.push('Waiting for the previous answer.')
   const canSend = blockers.length === 0
@@ -881,21 +974,20 @@ export default function App() {
   const handleSend = useCallback(async () => {
     const output = multiFile ? bundle : effective
     const singleFile = multiFile ? null : activeFile
-    if (!canSend || !config) return
+    if (!canSend || !config || !sanitizedQuestion) return
     if (!questionOnly && !output) return
     if (!questionOnly && !multiFile && (!singleFile || !scanState)) return
     const policy = buildScanPolicy(policyUi, activeProject)
-    const allowlistHashes = questionOnly
-      ? []
-      : [
-          ...new Set([
-            ...evidenceEntries.flatMap((entry) => entry.effective?.allowlistHashes ?? []),
-            ...activeProject.allowlist.map((entry) => entry.valueHash),
-          ]),
-        ]
-    const userQuestion = question.trim()
+    const allowlistHashes = [
+      ...new Set([
+        ...(questionOnly ? [] : evidenceEntries.flatMap((entry) => entry.effective?.allowlistHashes ?? [])),
+        ...activeProject.allowlist.map((entry) => entry.valueHash),
+      ]),
+    ]
+    const sentQuestion = sanitizedQuestion
+    const originalQuestion = trimmedQuestion
     const basePayload: AiRequestPayload = {
-      question: userQuestion,
+      question: sentQuestion,
       model: selectedModel,
       project: activeProject.name,
       sessionId: activeSessionId,
@@ -946,7 +1038,17 @@ export default function App() {
         return
       }
     } else if (questionOnly) {
-      payload = { ...basePayload }
+      payload = {
+        ...basePayload,
+        policy: {
+          profile: policy.profile,
+          pii: policy.pii,
+          entropy: policy.entropy,
+          customRules: policy.customRules,
+          allowlistCount: activeProject.allowlist.length,
+        },
+        allowlistHashes,
+      }
     } else if (output) {
       payload = {
         ...basePayload,
@@ -971,9 +1073,8 @@ export default function App() {
     setAskingSince(Date.now())
     setElapsedSeconds(0)
     setAnswerError(null)
-    setApproval(false)
     setQuestion('')
-    setChatMessages((previous) => [...previous, { role: 'user', content: userQuestion }, { role: 'assistant', content: '' }])
+    setChatMessages((previous) => [...previous, { role: 'user', content: sentQuestion }, { role: 'assistant', content: '' }])
     const controller = new AbortController()
     askAbortRef.current = controller
     try {
@@ -991,7 +1092,13 @@ export default function App() {
           setChatMessages((previous) => {
             const next = [...previous]
             const last = next[next.length - 1]
-            if (last && last.role === 'assistant') next[next.length - 1] = { ...last, content: event.answer }
+            if (last && last.role === 'assistant') {
+              next[next.length - 1] = {
+                ...last,
+                content: event.answer,
+                ...(event.images && event.images.length > 0 ? { images: event.images } : {}),
+              }
+            }
             return next
           })
           setLastAudit(event.audit)
@@ -1005,7 +1112,7 @@ export default function App() {
         (error instanceof Error && /abort|cancel/i.test(error.name) || /cancel/i.test(error instanceof Error ? error.message : ''))
       const message = cancelled ? 'Request cancelled by user.' : error instanceof Error ? error.message : 'The AI request failed.'
       setAnswerError(message)
-      setQuestion(userQuestion)
+      setQuestion(originalQuestion)
       setChatMessages((previous) => {
         const next = [...previous]
         const last = next[next.length - 1]
@@ -1029,11 +1136,12 @@ export default function App() {
     evidenceEntries,
     multiFile,
     policyUi,
-    question,
     questionOnly,
     refreshSessions,
+    sanitizedQuestion,
     scanState,
     selectedModel,
+    trimmedQuestion,
   ])
 
   const handleStop = useCallback(() => {
@@ -1126,7 +1234,6 @@ export default function App() {
       setActiveSessionId(id)
       setChatLoading(true)
       setAnswerError(null)
-      setApproval(false)
       try {
         const detail = await getSessionDetail(id)
         setChatMessages(detail.messages)
@@ -1147,7 +1254,6 @@ export default function App() {
     setChatMessages([])
     setAnswerError(null)
     setLastAudit(null)
-    setApproval(false)
   }, [])
 
   const handleDeleteSession = useCallback(
@@ -1332,7 +1438,6 @@ export default function App() {
               onManualRedactHigh={handleManualRedactHigh}
               onCancelManual={() => {
                 if (activeFile) updateManualFor(activeFile.uploadId, () => null)
-                setApproval(false)
               }}
               onDownloadSanitized={handleDownloadSanitized}
               onCopySanitized={() => void handleCopySanitized()}
@@ -1356,6 +1461,10 @@ export default function App() {
             config={config}
             selectedModelInfo={selectedModelInfo}
             question={question}
+            sanitizedQuestion={sanitizedQuestion}
+            questionFindings={questionFindings}
+            questionChecking={questionChecking}
+            questionCheckError={questionCheckError}
             onQuestionChange={setQuestion}
             approval={approval}
             onApprovalChange={setApproval}

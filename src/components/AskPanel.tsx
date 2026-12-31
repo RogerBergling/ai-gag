@@ -1,13 +1,40 @@
-import type { ChatMessage, PublicConfig, PublicModel } from '../lib/ai/types.ts'
+import type { ChatImage, ChatMessage, PublicConfig, PublicModel } from '../lib/ai/types.ts'
 import type { EffectiveOutput } from '../lib/appTypes.ts'
+import type { PublicFinding } from '../lib/security/types.ts'
 import { formatBytes, formatNumber, formatTimestamp } from '../lib/format.ts'
+import { extractInlineDataImages, responseImageSrc } from '../lib/responseImages.ts'
 import { Badge, Panel, Spinner } from './ui.tsx'
 import { Icon } from './Icon.tsx'
+
+function ResponseImages({ images, fallbackAlt }: { images: ChatImage[]; fallbackAlt: string }) {
+  const safe = images
+    .map((image, index) => {
+      const src = responseImageSrc(image)
+      if (!src) return null
+      return { src, alt: image.alt ?? `${fallbackAlt} ${index + 1}` }
+    })
+    .filter((item): item is { src: string; alt: string } => item !== null)
+  if (safe.length === 0) return null
+  return (
+    <div className="chat-images">
+      {safe.map((image, index) => (
+        <figure key={`${image.alt}-${index}`} className="chat-image">
+          <img src={image.src} alt={image.alt} loading="lazy" />
+          <figcaption>{image.alt}</figcaption>
+        </figure>
+      ))}
+    </div>
+  )
+}
 
 export function AskPanel({
   config,
   selectedModelInfo,
   question,
+  sanitizedQuestion,
+  questionFindings,
+  questionChecking,
+  questionCheckError,
   onQuestionChange,
   approval,
   onApprovalChange,
@@ -27,6 +54,10 @@ export function AskPanel({
   config: PublicConfig | null
   selectedModelInfo: PublicModel | null
   question: string
+  sanitizedQuestion: string
+  questionFindings: PublicFinding[]
+  questionChecking: boolean
+  questionCheckError: string | null
   onQuestionChange: (value: string) => void
   approval: boolean
   onApprovalChange: (checked: boolean) => void
@@ -49,6 +80,14 @@ export function AskPanel({
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant' && message.content.trim())
   const aiDisabled = config?.aiMode === 'disabled'
   const valid = !hasFiles || Boolean(effective && effective.remainingHighConfidence === 0 && effective.unresolvedReview === 0)
+  const findingCounts = new Map<string, number>()
+  for (const finding of questionFindings) {
+    findingCounts.set(finding.label, (findingCounts.get(finding.label) ?? 0) + 1)
+  }
+  const questionFindingSummary = [...findingCounts.entries()]
+    .slice(0, 5)
+    .map(([label, count]) => `${label} ×${count}`)
+    .join(', ')
 
   return (
     <Panel
@@ -99,8 +138,9 @@ export function AskPanel({
           ) : (
             <>
               <strong>Egress warning:</strong> no file attachment will be sent. The selected model{' '}
-              {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive your question as written — do not include secrets
-              in the question. Raw evidence originals and placeholder mappings never reach the model.
+              {selectedModelInfo ? <>({selectedModelInfo.name} via OpenCode Go)</> : ''} will receive your question after the local secret check;
+              detected secrets or PII are replaced with typed placeholders before sending. Raw evidence originals and placeholder mappings never reach the
+              model.
               {selectedModelInfo?.go.training ? ' This model is flagged as training on request data.' : ''}
               {selectedModelInfo?.go.zdr === false ? ' This model is flagged as not ZDR in the live catalog.' : ''}
             </>
@@ -120,9 +160,33 @@ export function AskPanel({
           disabled={asking || aiDisabled}
         />
         <span className="field-hint">
-          {question.length}/4000 characters. Treat any answer as analysis of sanitized evidence, not as a verified root cause.
+          {question.length}/4000 characters. Question text is checked locally for secrets and redacted before sending. Treat any answer as analysis of
+          sanitized evidence, not as a verified root cause.
         </span>
       </label>
+
+      <div className="question-check" aria-live="polite">
+        {questionChecking ? (
+          <span className="muted small">
+            <Spinner label="Checking question text locally for secrets…" />
+          </span>
+        ) : questionCheckError ? (
+          <div className="notice notice-danger compact" role="alert">
+            <Icon name="alert" size={14} /> Could not check the question text locally: {questionCheckError}
+          </div>
+        ) : questionFindings.length > 0 ? (
+          <div className="notice notice-warn compact" role="status">
+            <Icon name="shield" size={14} />
+            <span>
+              <strong>Secret check:</strong> {questionFindings.length} potential finding{questionFindings.length === 1 ? '' : 's'} in the question
+              {questionFindingSummary ? ` (${questionFindingSummary})` : ''} will be redacted before sending. Outbound question:{' '}
+              <span className="mono">{sanitizedQuestion}</span>
+            </span>
+          </div>
+        ) : question.trim() ? (
+          <span className="field-hint">Checked locally for secrets — no secret patterns detected in the question.</span>
+        ) : null}
+      </div>
 
       <details className="collapsible outbound-preview">
         <summary>
@@ -144,12 +208,12 @@ export function AskPanel({
                   <div className="mono">none — question only</div>
                 </div>
                 <div>
-                  <span className="field-label">Question</span>
-                  <div className="outbound-question">{question.trim() || '—'}</div>
+                  <span className="field-label">Question (sanitized)</span>
+                  <div className="outbound-question">{sanitizedQuestion || '—'}</div>
                 </div>
               </div>
               <pre className="outbound-artifact mono" aria-label="Question-only outbound preview">
-                {question.trim() || '—'}
+                {sanitizedQuestion || '—'}
               </pre>
             </div>
           ) : effective && valid ? (
@@ -178,8 +242,8 @@ export function AskPanel({
                   </div>
                 </div>
                 <div>
-                  <span className="field-label">Question</span>
-                  <div className="outbound-question">{question.trim() || '—'}</div>
+                  <span className="field-label">Question (sanitized)</span>
+                  <div className="outbound-question">{sanitizedQuestion || '—'}</div>
                 </div>
                 <div>
                   <span className="field-label">Generated</span>
@@ -209,15 +273,9 @@ export function AskPanel({
             onChange={(event) => onApprovalChange(event.target.checked)}
           />
           <span>
-            I approve{' '}
-            {!hasFiles
-              ? demo
-                ? 'sending this question to the demo simulator'
-                : 'sending this question to the selected model'
-              : demo
-                ? `sending this sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the demo simulator`
-                : `sending this exact sanitized ${multiFile ? 'evidence bundle' : 'payload'} to the selected model`}
-            .{hasFiles && effective ? (
+            I approve sending sanitized {hasFiles ? (multiFile ? 'evidence bundles and questions' : 'payloads and questions') : 'questions'} to the{' '}
+            {demo ? 'demo simulator' : 'selected model'} for this browser session — kept until I uncheck it or switch models.
+            {hasFiles && effective ? (
               <span className="mono approval-hash" title={effective.sha256}>
                 {' '}sha256:{effective.sha256.slice(0, 16)}…
               </span>
@@ -279,22 +337,36 @@ export function AskPanel({
           </div>
         ) : (
           <div className="chat">
-            {messages.map((message, index) => (
-              <div key={`${message.role}-${index}`} className={`chat-message chat-${message.role}`}>
-                <div className="chat-role">
-                  {message.role === 'user' ? 'You' : demo ? 'ai-gag demo (simulated)' : `ai-gag · ${selectedModelInfo?.name ?? 'model'}`}
+            {messages.map((message, index) => {
+              const inline = extractInlineDataImages(message.content)
+              const imageKeys = new Set<string>()
+              const messageImages: ChatImage[] = []
+              for (const image of [...(message.images ?? []), ...inline.images]) {
+                const key = `${image.mimeType}:${image.dataBase64}`
+                if (imageKeys.has(key)) continue
+                imageKeys.add(key)
+                messageImages.push(image)
+              }
+              return (
+                <div key={`${message.role}-${index}`} className={`chat-message chat-${message.role}`}>
+                  <div className="chat-role">
+                    {message.role === 'user' ? 'You' : demo ? 'ai-gag demo (simulated)' : `ai-gag · ${selectedModelInfo?.name ?? 'model'}`}
+                  </div>
+                  <div className="chat-content">
+                    {inline.text ? (
+                      inline.text
+                    ) : message.role === 'assistant' && asking && messageImages.length === 0 ? (
+                      <Spinner label="Thinking…" />
+                    ) : messageImages.length === 0 ? (
+                      <span className="muted">No content.</span>
+                    ) : null}
+                    {messageImages.length > 0 ? (
+                      <ResponseImages images={messageImages} fallbackAlt={message.role === 'assistant' ? 'AI response image' : 'Attached image'} />
+                    ) : null}
+                  </div>
                 </div>
-                <div className="chat-content">
-                  {message.content ? (
-                    message.content
-                  ) : message.role === 'assistant' && asking ? (
-                    <Spinner label="Thinking…" />
-                  ) : (
-                    <span className="muted">No content.</span>
-                  )}
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>

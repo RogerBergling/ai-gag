@@ -293,9 +293,56 @@ export async function verifyApprovedPayload(
     throw new HttpError(400, 'artifact_required', 'The sanitized artifact must be a string when provided.')
   }
 
+  // Parse the policy for both artifact and question-only turns. Artifact
+  // requests require a policy summary; question-only requests may omit it and
+  // fall back to the default policy for scanning the question text.
+  const rawPolicy = asRecord(body.policy)
+  const policy = typeof body.content === 'string' || rawPolicy ? parsePolicy(rawPolicy) : defaultPolicy()
+  const allowlistHashes = Array.isArray(body.allowlistHashes)
+    ? body.allowlistHashes
+        .filter((value): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value))
+        .map((value) => value.toLowerCase())
+        .slice(0, 5000)
+    : []
+  const allowSet = new Set(allowlistHashes)
+
+  // Independently scan the question text field for secrets. The browser
+  // sanitizes it locally; the server gate still rejects raw secrets if a
+  // client bypasses the UI.
+  let questionAnalysis
+  try {
+    questionAnalysis = await analyzeDocument(question, {
+      fileName: 'question.txt',
+      policy,
+      formatHint: 'text',
+    })
+  } catch (error) {
+    if (error instanceof ScanFailure) {
+      throw new HttpError(400, 'invalid_question', error.message)
+    }
+    throw error
+  }
+  const questionViolating: Array<{ type: string; severity: Severity }> = []
+  for (const finding of questionAnalysis.result.findings) {
+    const allowlisted = allowSet.has(finding.valueHash) && isAllowlistableFinding(finding)
+    if (allowlisted) continue
+    if (isBlockingFinding(finding)) questionViolating.push({ type: finding.type, severity: finding.severity })
+  }
+  if (questionViolating.length > 0) {
+    const typeCounts: Record<string, number> = {}
+    for (const finding of questionViolating) {
+      typeCounts[finding.type] = (typeCounts[finding.type] ?? 0) + 1
+    }
+    throw new HttpError(
+      422,
+      'unsanitized_question',
+      `The question still contains ${questionViolating.length} blocking high-confidence finding${questionViolating.length === 1 ? '' : 's'} that cannot be allowlisted. Redact the question before sending.`,
+      { counts: typeCounts },
+    )
+  }
+
   // Files are optional: a request without `content` is a question-only turn.
   if (typeof body.content !== 'string') {
-    const policy = defaultPolicy()
     const now = new Date().toISOString()
     const serverVerification: NonNullable<AuditSummary['serverVerification']> = {
       verifiedAt: now,
@@ -317,8 +364,13 @@ export async function verifyApprovedPayload(
         profile: policy.profile,
         pii: policy.pii,
         entropy: policy.entropy,
-        customRules: [],
-        allowlistCount: 0,
+        customRules: policy.customRules.map((rule) => ({
+          id: rule.id,
+          name: rule.name,
+          severity: rule.severity,
+          placeholderType: rule.placeholderType,
+        })),
+        allowlistCount: allowlistHashes.length,
       },
       counts: {
         total: 0,
@@ -351,7 +403,7 @@ export async function verifyApprovedPayload(
       policy,
       audit,
       serverVerification,
-      allowlistHashes: [],
+      allowlistHashes,
     }
   }
 
@@ -398,17 +450,6 @@ export async function verifyApprovedPayload(
       throw new HttpError(400, 'invalid_artifact', 'A HAR/JSON artifact must remain valid JSON after redaction.')
     }
   }
-
-  // Re-parse policy with the same strict validation as the redactor.
-  const rawPolicy = asRecord(body.policy)
-  const policy = parsePolicy(rawPolicy)
-  const allowlistHashes = Array.isArray(body.allowlistHashes)
-    ? body.allowlistHashes
-        .filter((value): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value))
-        .map((value) => value.toLowerCase())
-        .slice(0, 5000)
-    : []
-  const allowSet = new Set(allowlistHashes)
 
   let analysis
   try {

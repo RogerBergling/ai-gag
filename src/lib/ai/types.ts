@@ -88,9 +88,19 @@ export interface SessionSummary {
   audit: AuditSummary | null
 }
 
+export type ResponseImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+
+export interface ChatImage {
+  mimeType: ResponseImageMime
+  dataBase64: string
+  alt?: string
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
+  /** Safe inline raster images returned by the model (data URLs only; remote URLs are ignored). */
+  images?: ChatImage[]
 }
 
 export interface SessionDetail {
@@ -136,13 +146,14 @@ export interface AiRequestPayload {
 export type AiStreamEvent =
   | { type: 'session'; appSessionId: string; opencodeSessionId: string | null; artifactSha256: string; demo: boolean }
   | { type: 'delta'; text: string }
-  | { type: 'done'; appSessionId: string; answer: string; audit: AuditSummary; demo: boolean }
+  | { type: 'done'; appSessionId: string; answer: string; images?: ChatImage[]; audit: AuditSummary; demo: boolean }
   | { type: 'error'; code: string; message: string }
 
 export interface AiAnswerResponse {
   appSessionId: string
   opencodeSessionId: string | null
   answer: string
+  images?: ChatImage[]
   model: string
   audit: AuditSummary | null
   demo: boolean

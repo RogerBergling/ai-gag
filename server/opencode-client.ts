@@ -1,4 +1,9 @@
-import type { ChatMessage } from '../src/lib/ai/types.ts'
+import type { ChatImage, ChatMessage } from '../src/lib/ai/types.ts'
+import {
+  MAX_RESPONSE_IMAGES,
+  extractImagesFromMessageParts,
+  extractInlineDataImages,
+} from '../src/lib/responseImages.ts'
 import type { OpenCodeConfig } from './config.ts'
 import { OpenCodeError } from './errors.ts'
 
@@ -8,6 +13,7 @@ export interface OpenCodeSessionInfo {
 
 export interface OpenCodeAssistantResult {
   answer: string
+  images?: ChatImage[]
   messageId: string | null
   cost: number | null
   usage: Record<string, unknown> | null
@@ -41,7 +47,7 @@ interface AssistantMessage {
   id?: string
   type?: string
   time?: { created?: number; completed?: number; streamed?: number }
-  content?: Array<{ type?: string; text?: string }>
+  content?: Array<Record<string, unknown> & { type?: string; text?: string }>
   error?: { message?: string; type?: string; status?: number } | null
   cost?: number | null
   tokens?: Record<string, unknown> | null
@@ -57,6 +63,21 @@ function messageText(message: AssistantMessage): string {
     .filter((part) => part?.type === 'text' && typeof part.text === 'string')
     .map((part) => part.text as string)
     .join('')
+}
+
+function assistantTextAndImages(message: AssistantMessage): { text: string; images: ChatImage[] } {
+  const inline = extractInlineDataImages(messageText(message))
+  const combined = [...extractImagesFromMessageParts(message.content), ...inline.images]
+  const seen = new Set<string>()
+  const images: ChatImage[] = []
+  for (const image of combined) {
+    const key = `${image.mimeType}:${image.dataBase64}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    images.push(image)
+    if (images.length >= MAX_RESPONSE_IMAGES) break
+  }
+  return { text: inline.text, images }
 }
 
 function extractQuestion(text: string): string {
@@ -267,7 +288,7 @@ export class OpenCodeClient implements OpenCodeClientLike {
       // from returning the previous answer during the polling race.
       if (assistant && (assistant.time?.created ?? 0) >= input.since) {
         lastMessage = assistant
-        const text = messageText(assistant)
+        const { text, images } = assistantTextAndImages(assistant)
         if (text && text !== lastText) {
           lastText = text
           input.onUpdate?.(text)
@@ -281,11 +302,12 @@ export class OpenCodeClient implements OpenCodeClientLike {
           )
         }
         if (typeof assistant.time?.completed === 'number') {
-          if (!text.trim()) {
+          if (!text.trim() && images.length === 0) {
             throw new OpenCodeError(502, 'opencode_empty', 'OpenCode returned an empty answer.')
           }
           return {
             answer: text,
+            ...(images.length > 0 ? { images } : {}),
             messageId: assistant.id ?? null,
             cost: typeof assistant.cost === 'number' ? assistant.cost : null,
             usage: assistant.tokens ?? null,
@@ -295,10 +317,11 @@ export class OpenCodeClient implements OpenCodeClientLike {
       await sleep(450)
     }
     if (lastMessage) {
-      const text = messageText(lastMessage)
-      if (text.trim()) {
+      const { text, images } = assistantTextAndImages(lastMessage)
+      if (text.trim() || images.length > 0) {
         return {
           answer: text,
+          ...(images.length > 0 ? { images } : {}),
           messageId: lastMessage.id ?? null,
           cost: typeof lastMessage.cost === 'number' ? lastMessage.cost : null,
           usage: lastMessage.tokens ?? null,
@@ -332,8 +355,10 @@ export class OpenCodeClient implements OpenCodeClientLike {
         if (message.type === 'user' && typeof message.text === 'string') {
           messages.push({ role: 'user', content: extractQuestion(message.text) })
         } else if (message.type === 'assistant') {
-          const text = messageText(message as AssistantMessage)
-          if (text.trim()) messages.push({ role: 'assistant', content: text })
+          const { text, images } = assistantTextAndImages(message as unknown as AssistantMessage)
+          if (text.trim() || images.length > 0) {
+            messages.push({ role: 'assistant', content: text, ...(images.length > 0 ? { images } : {}) })
+          }
         }
       }
       const cursorRecord =

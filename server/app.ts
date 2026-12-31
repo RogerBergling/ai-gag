@@ -413,11 +413,20 @@ async function runLiveRequest(
     })
     store.touchSession(appSessionId)
     completed = true
-    emit({ type: 'done', appSessionId, answer: answer.answer, audit: verified.audit, demo: false })
+    const images = answer.images && answer.images.length > 0 ? answer.images : undefined
+    emit({
+      type: 'done',
+      appSessionId,
+      answer: answer.answer,
+      ...(images ? { images } : {}),
+      audit: verified.audit,
+      demo: false,
+    })
     return {
       appSessionId,
       opencodeSessionId,
       answer: answer.answer,
+      ...(images ? { images } : {}),
       model: verified.model,
       audit: verified.audit,
       demo: false,
@@ -624,6 +633,7 @@ export function createApp(deps: AppDeps): Server {
             appSessionId: result.appSessionId,
             opencodeSessionId: null,
             answer: result.answer,
+            ...(result.images && result.images.length > 0 ? { images: result.images } : {}),
             model: payload.model,
             audit: result.audit,
             demo: true,

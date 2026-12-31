@@ -1060,6 +1060,46 @@ kbd {
   max-height: 360px;
 }
 
+.question-check {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-check:empty {
+  display: none;
+}
+
+.chat-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.chat-image {
+  margin: 0;
+  max-width: min(100%, 480px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  padding: 6px;
+}
+
+.chat-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 6px;
+}
+
+.chat-image figcaption {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
 .file-card {
   display: flex;
   align-items: flex-start;

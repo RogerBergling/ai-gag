@@ -524,6 +524,81 @@ describe('server-side send gate and live OpenCode flow', () => {
     expect(JSON.stringify(sessions.body)).not.toContain('How should I rotate an API key safely?')
   })
 
+  it('rejects raw secrets in the question field and accepts locally sanitized placeholders', async () => {
+    const harness = await makeHarness()
+    const rawQuestion = 'I leaked sk-demo-0123456789abcdefghijklmnop in a log — what should I do?'
+    const rejected = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({
+        question: rawQuestion,
+        model: 'deepseek-v4.1-flash',
+        approval: { approved: true, approvedAt: '2026-12-30T12:00:00.000Z', unreviewedHighConfidence: 0 },
+      }),
+    )
+    expect(rejected.response.status).toBe(422)
+    expect(rejected.body.code).toBe('unsanitized_question')
+    expect(rejected.body.counts['api-key']).toBeGreaterThan(0)
+    expect(JSON.stringify(rejected.body)).not.toContain('sk-demo-0123456789abcdefghijklmnop')
+    expect(harness.promptCalls).toHaveLength(0)
+
+    const approved = await buildApprovedBody(buildDemoLog(), 'gateway.demo.log')
+    const rejectedWithFile = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({ ...approved.body, question: rawQuestion }),
+    )
+    expect(rejectedWithFile.response.status).toBe(422)
+    expect(rejectedWithFile.body.code).toBe('unsanitized_question')
+    expect(harness.promptCalls).toHaveLength(0)
+
+    const sanitizedQuestion = 'I leaked [REDACTED:API_KEY_1] in a log — what should I do?'
+    const accepted = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({
+        question: sanitizedQuestion,
+        model: 'deepseek-v4.1-flash',
+        approval: { approved: true, approvedAt: '2026-12-30T12:00:00.000Z', unreviewedHighConfidence: 0 },
+      }),
+    )
+    expect(accepted.response.status).toBe(200)
+    expect(harness.promptCalls).toHaveLength(1)
+    const prompt = harness.promptCalls[0] as Record<string, any>
+    expect(prompt.text).toContain(`<question>${sanitizedQuestion}</question>`)
+    expect(prompt.text).not.toContain('sk-demo-0123456789abcdefghijklmnop')
+    expect(prompt.fileUri).toBeUndefined()
+  })
+
+  it('passes safe inline model response images through JSON and SSE responses', async () => {
+    const png =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l0l6WQAAAABJRU5ErkJggg=='
+    const harness = await makeHarness({
+      opencode: {
+        waitForAnswer: async ({ onUpdate }) => {
+          onUpdate?.('Diagram ready.')
+          return {
+            answer: 'Diagram ready.',
+            images: [{ mimeType: 'image/png', dataBase64: png, alt: 'pipeline' }],
+            messageId: 'msg_img',
+            cost: null,
+            usage: null,
+          }
+        },
+      },
+    })
+    const approved = await buildApprovedBody(buildDemoLog(), 'gateway.demo.log')
+    const asked = await jsonRequest(harness.base, '/api/ai/ask', postJson(approved.body))
+    expect(asked.response.status).toBe(200)
+    expect(asked.body.images).toEqual([{ mimeType: 'image/png', dataBase64: png, alt: 'pipeline' }])
+
+    const stream = await fetch(`${harness.base}/api/ai/stream`, postJson(approved.body))
+    const streamText = await stream.text()
+    expect(streamText).toContain('"type":"done"')
+    expect(streamText).toContain('"images":[{"mimeType":"image/png"')
+    expect(streamText).toContain('"alt":"pipeline"')
+  })
+
   it('streams session, delta and done SSE events and never leaks hidden event fields', async () => {
     const harness = await makeHarness()
     const approved = await buildApprovedBody(buildDemoLog(), 'gateway.demo.log')
@@ -858,5 +933,22 @@ describe('demo mode isolation', () => {
     expect(latest.fileName).toBe('question-only')
     expect(latest.artifactSha256).toBe('')
     expect(latest.audit.counts.total).toBe(0)
+
+    const picture = await jsonRequest(
+      harness.base,
+      '/api/ai/ask',
+      postJson({
+        question: 'Show me a diagram of the redaction pipeline',
+        model: 'deepseek-v4.1-flash',
+        approval: { approved: true, approvedAt: new Date().toISOString(), unreviewedHighConfidence: 0 },
+      }),
+    )
+    expect(picture.response.status).toBe(200)
+    expect(picture.body.answer).toContain('synthetic demo image')
+    expect(picture.body.images?.[0]?.mimeType).toBe('image/png')
+    expect(picture.body.images?.[0]?.dataBase64.length).toBeGreaterThan(100)
+    const pictureDetail = await jsonRequest(harness.base, `/api/sessions/${picture.body.appSessionId}`)
+    const lastMessage = pictureDetail.body.messages[pictureDetail.body.messages.length - 1]
+    expect(lastMessage.images?.[0]?.mimeType).toBe('image/png')
   })
 })

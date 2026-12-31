@@ -40,6 +40,7 @@ describe('OpenCode HTTP client', () => {
               content: [
                 { type: 'reasoning', text: 'hidden reasoning' },
                 { type: 'text', text: 'Safe answer from OpenCode.' },
+                { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l0l6WQAAAABJRU5ErkJggg==' },
               ],
               cost: 0.001,
               tokens: { input: 100, output: 20 },
@@ -87,8 +88,45 @@ describe('OpenCode HTTP client', () => {
     })
     expect(result.answer).toBe('Safe answer from OpenCode.')
     expect(result.answer).not.toContain('hidden reasoning')
+    expect(result.images).toEqual([
+      {
+        mimeType: 'image/png',
+        dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l0l6WQAAAABJRU5ErkJggg==',
+      },
+    ])
     expect(updates).toContain('Safe answer from OpenCode.')
     expect(result.cost).toBe(0.001)
+  })
+
+  it('extracts safe inline markdown images in history and ignores remote or SVG parts', async () => {
+    const png =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l0l6WQAAAABJRU5ErkJggg=='
+    const fetchImpl = vi.fn(async () =>
+      json({
+        data: [
+          {
+            id: 'a1',
+            type: 'assistant',
+            time: { created: 1, completed: 2 },
+            content: [
+              { type: 'text', text: `Diagram: ![flow](data:image/png;base64,${png})` },
+              { type: 'image', url: 'https://evil.example/remote.png' },
+              { type: 'image', data: png, mimeType: 'image/svg+xml' },
+            ],
+          },
+        ],
+        cursor: { previous: null, next: null },
+      }),
+    ) as unknown as typeof fetch
+    const client = new OpenCodeClient({ ...BASE_CONFIG }, fetchImpl)
+    const messages = await client.getMessages('ses_img')
+    expect(messages).toEqual([
+      {
+        role: 'assistant',
+        content: 'Diagram: [Image: flow]',
+        images: [{ mimeType: 'image/png', dataBase64: png, alt: 'flow' }],
+      },
+    ])
   })
 
   it('extracts only user questions and assistant text for history, ignoring file payloads', async () => {

@@ -25,13 +25,15 @@ Browser tab (untrusted input, trusted execution boundary for raw data)
                   multiple files: buildEvidenceBundle() combines per-file sanitized outputs
                     into one labeled text bundle (FILE i/N sections) + aggregate audit + hashes
                   0 files: question-only outbound (no content, no hash, no attachment)
-              ──► question + explicit approval
+              ──► question field checked locally via Worker scan+redact (secrets/PII → placeholders)
+              ──► question + session-scoped approval (sessionStorage per selected model)
                         │ POST /api/ai/stream (SSE)
                         ▼
 App server
   ├─ same-origin + rate limit + JSON body cap
   ├─ verifyApprovedPayload (server/gate.ts)
   │    ├─ approval / question / model in live catalog
+  │    ├─ re-scan question text with shared analyzer; reject blocking findings (unsanitized_question)
   │    ├─ question-only (no content): zero-count audit, no attachment, no workspace write
   │    ├─ artifact/bundle content size (MAX_UPLOAD_MB and 20 MiB OpenCode cap)
   │    ├─ SHA-256, HAR/JSON shape, custom regex validation
@@ -39,6 +41,7 @@ App server
   │    └─ sanitize/whitelist binary + bundle audit metadata
   ├─ workspace.writeArtifact(...) only when an artifact/bundle is present
   ├─ SQLite metadata + audit (no content, questions or answers; question-only sessions use fileName "question-only" + empty artifact hash)
+  ├─ OpenCodeClient assistant image parts / inline data images validated via responseImages.ts
   └─ OpenCodeClient (Basic auth: opencode:<OPENCODE_PASSWORD>)
         ├─ GET/POST /api/session           (opencode-go/<model>)
         ├─ POST   /api/session/:id/prompt  (file:///workspace/...)
@@ -68,6 +71,7 @@ OpenCode server (cwd /workspace, /etc/opencode/opencode.json denies all tools)
 | `text.ts` | Control-character stripping without regex control escapes |
 | `../effective.ts` | Per-file effective-output resolution (base redaction vs manual rescan) and finding-readiness counts shared by single-file preview, bundle building and Send gating |
 | `../bundle.ts` | Multi-file sanitized bundle builder: labeled file sections, aggregate counts/by-type/policy audit, per-file manifest, deterministic bundle/original fingerprints, preview truncation and accumulation of allowlist hashes |
+| `../responseImages.ts` | Assistant response image validation/extraction: accepts bounded base64 raster images (`png/jpeg/gif/webp`) from OpenCode content parts or Markdown data URLs; ignores remote URLs/SVG/malformed data; safe `data:` URL construction |
 
 ### Binary static analysis
 
@@ -112,10 +116,10 @@ Editing the active file's sanitized text marks that file's manual draft dirty an
 | --- | --- |
 | `config.ts` | Parses env vars, clamps limits, derives `maxAttachmentBytes`, validates live AI requirements |
 | `app.ts` | HTTP routing, static SPA with CSP/security headers, SSE streaming, rate limiting, same-origin checks, metadata endpoints |
-| `gate.ts` | Approval/artifact validation, question-only branch (no content → zero-count audit, no attachment), server-side re-scan of artifact or bundle, allowlist hash matching, audit sanitization/merge with server verification, whitelisted binary and bundle audit summaries |
+| `gate.ts` | Approval/artifact validation, question-text re-scan (`unsanitized_question`) for every request, question-only branch (no content → zero-count audit, no attachment), server-side re-scan of artifact or bundle, allowlist hash matching, audit sanitization/merge with server verification, whitelisted binary and bundle audit summaries |
 | `workspace.ts` | Sanitized artifact writing under `/workspace/artifacts/<uuid>/<safeName>` (mode 0600/0700), path confinement, retention cleanup |
 | `store.ts` | SQLite schema: `sessions` + `audits`; metadata/audit only; follow-up audit rows; latest-audit subquery per session (no duplicate rows); cascade delete |
-| `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, latest-assistant baseline, prompt with `file://` attachment, assistant message polling with previous-message exclusion, session interrupt, cursor-paginated history extraction (questions unwrapped from `<question>`), best-effort delete |
+| `opencode-client.ts` | Basic-auth client: health, create session with `{providerID:'opencode-go', id}`, model switch, latest-assistant baseline, prompt with `file://` attachment, assistant message polling with previous-message exclusion, safe inline image extraction from content parts/Markdown data URLs, session interrupt, cursor-paginated history extraction (questions unwrapped from `<question>`), best-effort delete |
 | `catalog.ts` | Live Go models/usage fetch + mapping, in-memory model cache, error redaction |
 | `demo.ts` | In-memory seeded history, demo catalog/usage, fake audit and simulated answer (streaming/JSON) with no OpenCode/external calls |
 | `main.ts` | Wires dependencies, starts server, cleanup timer, graceful shutdown |
@@ -154,16 +158,19 @@ When `DEMO_MODE=true`:
 - `/api/config` reports `aiMode: "demo"`.
 - `/api/models` and `/api/usage` return fixtures from `src/lib/demo/demoData.ts` without fetching.
 - `/api/sessions` returns two seeded fake sessions; `/api/sessions/:id` returns fake conversation messages.
-- `/api/ai/ask` and `/api/ai/stream` only validate question/model, then call `simulateDemoRequest` which builds a canned answer from metadata/question/audit counts and stores it in the in-memory `DemoStore`. No OpenCode client, workspace writes, models provider or usage provider is touched.
-- The browser omits `content` (the sanitized artifact) from demo requests, so even uploaded content stays in the tab. Question-only demo requests omit audit/policy too; the simulated answer states that no file was attached. Demo sessions reset on restart.
+- `/api/ai/ask` and `/api/ai/stream` only validate question/model, then call `simulateDemoRequest` which builds a canned answer from metadata/question/audit counts and stores it in the in-memory `DemoStore`. No OpenCode client, workspace writes, models provider or usage provider is touched. If the demo question asks for a picture/image/diagram/chart, the simulated answer includes a small synthetic PNG data image to demonstrate safe inline image rendering and history storage.
+- The browser omits `content` (the sanitized artifact) from demo requests, so even uploaded content stays in the tab. The browser still sanitizes the question field locally; question-only demo requests omit audit/policy too and the simulated answer states that no file was attached. Demo sessions reset on restart.
 
 ## Frontend state flow
 
 - `useScanWorker` owns one module Worker; requests are correlated by id with a 60s timeout. Scan progress events update the active file's progress bar. The Worker stores analyses keyed by scan ID, replaces the prior analysis per `documentId`, supports `discard` for removed/cleared files and prunes stale entries.
 - App state holds an ordered list of loaded files (max 8), a per-file UI state map (scan result, decisions, redaction, scanning progress/errors, manual edit, redaction loading) and an `activeFileId`. Adding files assigns a stable ordinal and placeholder prefix (`FILE2`, `FILE3`, … for later files), resets the conversation/session for the new evidence set and starts an independent Worker scan per file. Text files are decoded as UTF-8; binary uploads are kept as an `ArrayBuffer` only for local static analysis. Removing a file, clearing all files or switching files updates active selection and discards removed analyses.
 - Policy/project changes re-scan every loaded file with preserved per-file decisions; per-file decision changes run `worker.redact` for that file. Manual edits/rescans are tracked per file and use that file's placeholder prefix. Raw secrets never cross the Worker boundary in public findings; sanitized strings are returned for preview/download/send and stay in tab memory.
-- Each file's `effective` output is non-null only when no high-confidence finding remains unresolved/kept raw and any manual edit has been re-scanned clean. With one file, that output is the send payload; with multiple files, a memoized `buildEvidenceBundle` effect runs only when all per-file outputs are ready and produces the combined `EffectiveBundle` (cleared immediately when any file changes/scanning/manual-edit is pending). Both bundle button actions and the explicit Send gate use this combined output. With **no files**, evidence blockers are skipped: `AskPanel` treats the outbound as question-only (`outbound` is null), shows the question + model with "no attachment" in the outbound preview, and sends `{ question, model, project, fileName: "question-only", format: "text", approval }` without `content`, hashes, policy, audit or allowlist hashes.
+- Each file's `effective` output is non-null only when no high-confidence finding remains unresolved/kept raw and any manual edit has been re-scanned clean. With one file, that output is the send payload; with multiple files, a memoized `buildEvidenceBundle` effect runs only when all per-file outputs are ready and produces the combined `EffectiveBundle` (cleared immediately when any file changes/scanning/manual-edit is pending). Both bundle button actions and the explicit Send gate use this combined output. With **no files**, evidence blockers are skipped: `AskPanel` treats the outbound as question-only (`outbound` is null), shows the sanitized question + model with "no attachment" in the outbound preview, and sends `{ question, model, project, fileName: "question-only", format: "text", policy, allowlistHashes, approval }` without `content`, artifact hashes or audit (demo question-only omits policy/custom rules too).
 - History renders question-only sessions with `question-only` / "no file attachment" instead of a hash; the server stores `fileName: "question-only"` with an empty `artifact_sha256` and zero-count audit.
+- **Question secret check:** a debounced effect (200ms) runs the current trimmed question through Worker `scan` (documentId `question-draft`) with the active policy, marks all resulting findings as redacted, and stores the sanitized question + public findings keyed by question text + policy fingerprint. Send stays blocked while the check is missing/stale or errored; the UI shows a masked finding summary (labels/counts only), and the outbound preview/chat use the sanitized question. Question-only live payloads include `policy`/`allowlistHashes` so the server can re-scan the question with the same rules.
+- **Approval:** checkbox state is derived from `approvedModel` (stored in `sessionStorage`); checking records the currently selected model, unchecking clears it, and switching models makes `approval` false until the new model is approved. It is not reset by question edits/sends/rescans.
+- **Response images:** the streaming `done` event and history messages may include `images: ChatImage[]`; the chat renderer additionally extracts safe inline Markdown data-URL images, combines/dedupes with message images, and renders validated raster images as `data:` URLs with captions. Remote image URLs and SVG are ignored.
 - History loading fetches metadata/messages from `/api/sessions/:id`; sending with an active session appends to that OpenCode session (new artifact/bundle appended to workspace, new audit row, model switched if needed). App DB never stores chat text.
 
 ## Build and deployment

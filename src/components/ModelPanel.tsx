@@ -121,6 +121,7 @@ export function ModelPanel({
                   structured output: {selected.capabilities.structuredOutput ? 'yes' : 'no'}
                 </Badge>
                 <Badge tone="neutral">input: {selected.modalities.input.join(', ')}</Badge>
+                <Badge tone="neutral">output: {selected.modalities.output.join(', ')}</Badge>
                 <Badge
                   tone={selected.go.training === false ? 'good' : selected.go.training === true ? 'warn' : 'neutral'}
                   title={

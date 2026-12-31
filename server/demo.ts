@@ -4,6 +4,7 @@ import {
   QUESTION_ONLY_FILE_NAME,
   type AiRequestPayload,
   type AiStreamEvent,
+  type ChatImage,
   type ChatMessage,
   type SessionSummary,
   type UsageResponse,
@@ -13,6 +14,39 @@ import { stripControlChars } from '../src/lib/security/text.ts'
 import { HttpError } from './errors.ts'
 
 const DEMO_USAGE_RESPONSE: UsageResponse = DEMO_USAGE as UsageResponse
+
+const DEMO_RESPONSE_IMAGE: ChatImage = {
+  mimeType: 'image/png',
+  alt: 'Synthetic demo chart (locally simulated)',
+  dataBase64: [
+    'iVBORw0KGgoAAAANSUhEUgAAAeAAAADwCAYAAADYdbe6AAAGa0lEQVR42u3VrQ2AMBgGYcZAIDEkTMUWrECYD88IGIIrCo9p',
+    '05/nklugb/Nd1w9jIEmSae08AkmSAkySpACTJEkBJklSgEmSpACTJCnAJElSgEmSFGCSJCnAJEkKMEmSAkySJAWYJEkBJkmS',
+    'AkySpACTJEkBJklSgEmSpACTJCnAJEkKMEmSFGCSJAWYJEkKMEmSAkySJAWYJEkBJkmSAkySpACTJCnAJElSgEmSFGCSJCnA',
+    'JEkWGuBzmwNJkkyrAJMkKcAkSQowSZKMFeDnvgJJkkyrAJMkKcAkSQowSZIUYJIkBZgkSQowSZICTJIkBZgkSQEmSZICTJKk',
+    'AJMkKcAkSVKASZIUYJIkKcAkSQowSZIUYJIkBZgkSQowSZIC/AkAQAwEWIABAAIswAAAARZgAQYACLAAAwAEWIABABBgAQYA',
+    'CLAAAwAgwAIMABBgAQYAQIAFGAAgwAIMABBgARZgAIAACzAAQIAFGAAAARZgAIAACzAAAAIswAAAARZgAAAEWIABAAIswAAA',
+    'ARZgAQYACLAAAwAEWIABABBgAQYACLAAAwAgwAIMABBgAQYAQIAFGAAgwAIMABBgARZgAIAACzAAQIAFGAAAARZgAIAACzAA',
+    'AAIswAAAARZgAAAEWIABAAIswAAQg2nZsxACLMAABFiABViAAUCABViABRiAAAuwAAswAAiwAAswAAiwAAuwAAOAAAuwAAOA',
+    'AAuwAAswAAiwAAswAAiwAAuwAAMQYAEWYAEGAAEWYAEWYAACLMACLMAAIMACLMCAA+6A289+AizAgAMO+wmwAAMOuANuP/sJ',
+    'sAADDjjsJ8ACDDjgDrj97CfAAgw44PaznwALMOCAO+D2gwALMOCA289+AizAgAPugNvvH8c6Z6EACzDggEOABViAAQdcgO0n',
+    'wAIswIADbj8BFmABBhxwAbafAAuwAAMCbD8BFmABdgAccPvZz34CLMAC7ADYz372E2ABFmAHwAG3H+wnwAIMB8B+9rOfAAuw',
+    'ADsADrj9IMACLMBwwO1nP/sJsAALsAPggNuvzgNuPwEWYAiw/RxwAbafAAuwAy7A9hNg+wmwADvgAmw/B1yA7SfAAuyAw34C',
+    'bD8BFmAHXIDt54ALsAALsAA7AHDABdh+AizADrgA288Bt58ACzAcAPs54AJsPwEWYAdcgO3ngNtPgAUYDoADbj/72U+ABViA',
+    'HQD72c9+AizAcAAccPvZz34CLMAC7ADYz372E2ABFmAHwAG3n/0EWIAF2AFwwO1nP/sJsAALsAPggNvPfgIswHAAHHD72c9+',
+    'AizAAuwAOOD2s58ACzAcAAfcfvaznwCXGGAHwAGwn/3sJ8ACLMAOgP3sZz/7CbAAOwAOgP3sZz8BFmAfyAGwn/3sZz8BFmAH',
+    'wAGwn/3sJ8AC7AA4APazn/3sJ8AC7AA4APazn/0EWIAdAAfAfvazn/0EWIAdAPvZz372E2ABdgAcAPvZz34CLMAC7ADYz372',
+    's58AC7AD4ADYz372E2ABFmAHwH72s5/9BFiAHQAHwH72s58AC7AD4ADYz372s58AC7AD4ADYz372E2ABdgAcAPvZz372E2AB',
+    'dgDsZz/72U+ABdgBcADsZz/7CbAAC7ADYD/72c9+AizADoADYD/72U+ABViAHQD72c9+9hNgAXYAHAD72c9+AizADoADYD/7',
+    '2c9+AizADoADYD/72U+ABdgBcADsZz/72U+ABdgBsJ/97Gc/ARZgB8ABsJ/97CfAAizADoD97Gc/+wmwADsADoD97Gc/ARZg',
+    'AXYA7Gc/+9lPgAXYAXAA7Gc/+wmwAPtADoD97Gc/+wmwADsADoD97Gc/ARZgB8ABsJ/97Gc/ARZgB8B+9rOf/QRYgB0AB8B+',
+    '9rOf/QRYgB0A+9nPfvYT4PYCDABoEwEWYACAAAswAECABViAAQACLMAAAAEWYAAABFiAAQACLMAAAAiwAAMABFiAAQAQYAEG',
+    'AAhwlgEmSbIFBZgkSQEmSVKASZKkAJMkKcAkSVKASZIUYJIkKcAkSQowSZIUYJIkBZgkSQEmSZICTJKkAJMkSQEmSVKASZKk',
+    'AJMkKcAkSVKASZIUYJIkBZgkSQowSZICTJIkBZgkSQEmSZICTJKkAJMkSQEmSVKASZIUYJIkKcAkSQowSZIUYJIkBZgkSQow',
+    'SZICTJIkBZgkSQEmSVKASZKkAJMkWacvEcFUC4pP2UMAAAAASUVORK5CYII=',
+  ].join(''),
+}
+
+const DEMO_IMAGE_REQUEST = /\b(picture|image|photo|diagram|chart|graph|draw|illustrate|visuali[sz]e)\b/i
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -272,7 +306,14 @@ export async function simulateDemoRequest(
   store: DemoStore,
   emit: (event: AiStreamEvent) => void,
   streaming: boolean,
-): Promise<{ appSessionId: string; opencodeSessionId: string | null; answer: string; audit: AuditSummary; demo: true }> {
+): Promise<{
+  appSessionId: string
+  opencodeSessionId: string | null
+  answer: string
+  images?: ChatImage[]
+  audit: AuditSummary
+  demo: true
+}> {
   const question = cleanText(payload.question, 4000)
   if (!question) throw new HttpError(400, 'question_required', 'A question is required.')
   const model = DEMO_MODELS.find((candidate) => candidate.id === payload.model)
@@ -306,9 +347,17 @@ export async function simulateDemoRequest(
     store.create(summary)
     record = store.get(id) as DemoRecord
   }
-  const answer = buildDemoAnswer(payload, model.name, fileName, audit)
+  const baseAnswer = buildDemoAnswer(payload, model.name, fileName, audit)
+  const images = DEMO_IMAGE_REQUEST.test(question) ? [DEMO_RESPONSE_IMAGE] : []
+  const answer = images.length
+    ? `${baseAnswer}\n\nA synthetic demo image is included below to show inline response image rendering (no external request).`
+    : baseAnswer
   store.appendMessage(record.summary.id, { role: 'user', content: question })
-  store.appendMessage(record.summary.id, { role: 'assistant', content: answer })
+  store.appendMessage(record.summary.id, {
+    role: 'assistant',
+    content: answer,
+    ...(images.length > 0 ? { images } : {}),
+  })
 
   emit({
     type: 'session',
@@ -329,11 +378,19 @@ export async function simulateDemoRequest(
   } else {
     emit({ type: 'delta', text: answer })
   }
-  emit({ type: 'done', appSessionId: record.summary.id, answer, audit, demo: true })
+  emit({
+    type: 'done',
+    appSessionId: record.summary.id,
+    answer,
+    ...(images.length > 0 ? { images } : {}),
+    audit,
+    demo: true,
+  })
   return {
     appSessionId: record.summary.id,
     opencodeSessionId: null,
     answer,
+    ...(images.length > 0 ? { images } : {}),
     audit,
     demo: true,
   }

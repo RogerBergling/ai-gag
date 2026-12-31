@@ -234,16 +234,26 @@ test('multiple uploaded files are scanned separately and analyzed together as on
   await expect(page.locator('.bundle-file-chip')).toHaveCount(0)
 })
 
-test('question-only request works without a file and sends no attachment', async ({ page }) => {
+test('question-only request checks the question field for secrets, redacts them and sends no attachment', async ({ page }) => {
+  const rawSecret = 'sk-demo-0123456789abcdefghijklmnop'
+  const requestBodies: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/ai/')) requestBodies.push(request.postData() ?? '')
+  })
   await page.goto('/')
   await expect(page.locator('.findings-table tbody tr').first()).toBeVisible()
   await page.getByRole('button', { name: /Clear all/ }).click()
   await expect(page.locator('.file-card')).toHaveCount(0)
 
-  await page.locator('.question-input').fill('What is a redaction gate?')
+  await page.locator('.question-input').fill(`I leaked ${rawSecret} in a log — what should I do?`)
+  await expect(page.locator('.question-check')).toContainText('Secret check:')
+  await expect(page.locator('.question-check')).toContainText('[REDACTED:API_KEY_')
+  await expect(page.locator('.question-check')).not.toContainText(rawSecret)
+
   await page.locator('details.outbound-preview summary').click()
   await expect(page.locator('.outbound-preview')).toContainText('none — question only')
-  await expect(page.locator('.outbound-preview')).toContainText('What is a redaction gate?')
+  await expect(page.locator('.outbound-preview')).toContainText('[REDACTED:API_KEY_')
+  await expect(page.locator('.outbound-preview')).not.toContainText(rawSecret)
 
   const approval = page.locator('.approval-check input')
   await expect(approval).toBeEnabled()
@@ -253,8 +263,24 @@ test('question-only request works without a file and sends no attachment', async
   await send.click()
   await expect(page.locator('.chat-assistant')).toContainText('Demo response (simulated locally', { timeout: 15_000 })
   await expect(page.locator('.chat-assistant')).toContainText('Evidence: none (question only)')
+  await expect(page.locator('.chat-user')).toContainText('[REDACTED:API_KEY_')
+  await expect(page.locator('.chat-user')).not.toContainText(rawSecret)
   await expect(page.locator('.audit-footnote')).toContainText('Question-only session')
   await expect(page.getByRole('button', { name: /Download sanitized/ })).toHaveCount(0)
+  expect(requestBodies.join('\n')).toContain('[REDACTED:API_KEY_')
+  expect(requestBodies.join('\n')).not.toContain(rawSecret)
+  expect(await page.locator('body').innerText()).not.toContain(rawSecret)
+
+  // Session approval stays checked, so the next question needs no re-approval.
+  await expect(page.locator('.approval-check input')).toBeChecked()
+  await page.locator('.question-input').fill('Show me a picture diagram of the redaction pipeline')
+  const secondSend = page.getByRole('button', { name: /Approve and send to AI/ })
+  await expect(secondSend).toBeEnabled()
+  await secondSend.click()
+  await expect(page.locator('.chat-assistant').last()).toContainText('A synthetic demo image is included below', { timeout: 15_000 })
+  const responseImage = page.locator('.chat-assistant').last().locator('.chat-image img')
+  await expect(responseImage).toBeVisible()
+  expect(await responseImage.getAttribute('src')).toMatch(/^data:image\/png;base64,/)
 })
 
 test('review popup, bulk redaction, audit summary, exact sanitized preview and download', async ({ page }) => {
